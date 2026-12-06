@@ -42,6 +42,36 @@ notepad .env   # pega tu GROQ_API_KEY (y GEMINI_API_KEY / PEXELS_API_KEY si las 
 - **Gemini:** crea la clave gratis en Google AI Studio. En el nivel gratuito, Google puede usar tus peticiones para mejorar sus productos. Es un buen respaldo cuando se acaba el límite diario de Groq.
 - **Groq y Gemini** retiran modelos de vez en cuando. Si el modelo configurado ya no existe, auto-broll elige otro disponible y te avisa. Para fijar uno concreto, usa `GROQ_MODEL` o `GEMINI_MODEL` en `.env`.
 
+## Fuentes de recursos
+
+Para cada escena se prueban las fuentes de su tipo **en orden**, hasta que una descarga sale bien. Las que necesitan clave y no la tienen en `.env` se saltan solas. Sin ninguna clave, todo funciona con DuckDuckGo y las plantillas de memes.
+
+| Tipo de escena | Orden por defecto |
+|---|---|
+| `meme` | **Giphy** → **Klipy** → Imgflip → memegen.link → webs de memes → DuckDuckGo |
+| `image` | DuckDuckGo → Pixabay |
+| `stock_video` | Pexels → Pixabay → DuckDuckGo |
+
+| Fuente | Qué aporta | Clave |
+|---|---|---|
+| **Giphy** | GIFs de reacción en MP4. Es el mismo catálogo de los GIFs de **Instagram**, WhatsApp y Facebook. | `GIPHY_API_KEY` ([dashboard](https://developers.giphy.com/dashboard/), 100 peticiones/hora) |
+| **Klipy** | GIFs y memes en MP4; sustituye a Tenor, que Google cerró en junio de 2026 | `KLIPY_API_KEY` ([partner.klipy.com](https://partner.klipy.com/)) |
+| **Imgflip** | Las 100 plantillas de memes más usadas del mes | No |
+| **memegen.link** | ~200 plantillas clásicas, con enlace a Know Your Meme | No |
+| **Webs de memes** | Búsqueda en Know Your Meme, Imgflip, Reddit, 9GAG y Memedroid (a través de DuckDuckGo, sin scraping) | No |
+| **DuckDuckGo** | Búsqueda general de imágenes | No |
+| **Pexels** / **Pixabay** | Video stock vertical; Pixabay también da fotos libres | `PEXELS_API_KEY` / `PIXABAY_API_KEY` |
+
+- **GIFs:** se descargan en MP4, que Premiere maneja mejor que los `.gif`. Si el GIF dura menos que la escena, `timeline.xml` lo repite en bucle.
+- **Memes en el timeline:** se escalan para que **quepan enteros** en el cuadro 9:16, sin recortarse. El resto de recursos se escala para **cubrir** el cuadro completo.
+- **Cambiar el orden de las fuentes:** usa `MEME_SOURCES`, `IMAGE_SOURCES` o `STOCK_VIDEO_SOURCES` en `.env` (ver `.env.example`).
+- **Origen de cada archivo:** queda en `assets.json`, con la fuente y la página de donde salió. Giphy, Klipy y Pixabay piden que se mencione la fuente; revisa sus condiciones antes de publicar.
+- **No disponibles:**
+  - Reddit: su API ya no permite acceso sin aprobación.
+  - Imgur: no acepta registros nuevos.
+  - Know Your Meme: no tiene API.
+  - Tenor: cerrado.
+
 ## Lanzador con doble clic (Windows)
 
 `run_auto_broll.ps1` abre un selector para el audio y otro para el guion (puedes cancelar el del guion si no tienes). También puedes arrastrar el `.mp3` y el `.txt` juntos sobre el acceso directo. Después te pregunta qué proveedor usar y, al terminar, abre la carpeta de salida, que se crea junto al audio.

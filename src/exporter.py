@@ -92,11 +92,15 @@ def _audio_samplecharacteristics(parent: ET.Element) -> ET.Element:
     return sc
 
 
-def _base_scale(width: int | None, height: int | None) -> float:
-    """Escala (%) para que el asset CUBRA el cuadro 1080x1920."""
+def _base_scale(width: int | None, height: int | None, fit: bool = False) -> float:
+    """Escala (%) para que el asset CUBRA el cuadro 1080x1920 (o QUEPA entero si ``fit``).
+
+    Los memes usan ``fit``: un GIF horizontal recortado a 9:16 pierde el chiste.
+    """
     if not width or not height or width <= 0 or height <= 0:
         return 100.0
-    return max(SEQ_WIDTH / width, SEQ_HEIGHT / height) * 100.0
+    ratios = (SEQ_WIDTH / width, SEQ_HEIGHT / height)
+    return (min(ratios) if fit else max(ratios)) * 100.0
 
 
 # ---------------------------------------------------------------------------
@@ -189,6 +193,36 @@ def _compute_placements(assets: list[Asset]) -> list[tuple[Asset, int, int]]:
     return placements
 
 
+def source_frames(asset: Asset) -> int | None:
+    """Duración del video fuente en fotogramas (``None`` si es imagen o se desconoce)."""
+    if asset.media_kind != "video":
+        return None
+    duration = asset.extra.get("duration_sec") or asset.extra.get("duration")
+    try:
+        frames = sec_to_frames(float(duration))
+    except (TypeError, ValueError):
+        return None
+    return frames if frames > 0 else None
+
+
+def _split_for_loop(asset: Asset, start: int, end: int) -> list[tuple[int, int]]:
+    """Trocea [start, end) en tramos de la duración del video para repetirlo en bucle.
+
+    Un GIF convertido a MP4 suele durar 1-3 s; si la escena es más larga se
+    repite en lugar de quedar en negro al acabarse el archivo.
+    """
+    frames = source_frames(asset)
+    if frames is None or frames >= end - start:
+        return [(start, end)]
+    pieces: list[tuple[int, int]] = []
+    cursor = start
+    while cursor < end:
+        piece_end = min(cursor + frames, end)
+        pieces.append((cursor, piece_end))
+        cursor = piece_end
+    return pieces
+
+
 def _clipitem(
     track: ET.Element,
     index: int,
@@ -196,17 +230,19 @@ def _clipitem(
     start: int,
     end: int,
     file_ids: dict[str, str],
+    animate: bool = True,
 ) -> None:
     length = end - start
     path = Path(asset.path)
     width = asset.width or SEQ_WIDTH
     height = asset.height or SEQ_HEIGHT
+    file_frames = source_frames(asset) or length
 
     clip = _sub(track, "clipitem")
     clip.set("id", f"clipitem-{index}")
     _sub(clip, "name", path.name)
     _sub(clip, "enabled", "TRUE")
-    _sub(clip, "duration", length)
+    _sub(clip, "duration", file_frames)
     _rate(clip)
     _sub(clip, "start", start)
     _sub(clip, "end", end)
@@ -225,7 +261,7 @@ def _clipitem(
         _sub(file_el, "name", path.name)
         _sub(file_el, "pathurl", path_to_pathurl(path))
         _rate(file_el)
-        _sub(file_el, "duration", length)
+        _sub(file_el, "duration", file_frames)
         media = _sub(file_el, "media")
         video = _sub(media, "video")
         _video_samplecharacteristics(video, width, height)
@@ -234,7 +270,9 @@ def _clipitem(
     _sub(source, "mediatype", "video")
     _sub(source, "trackindex", 1)
 
-    _motion_filter(clip, asset.scene.animation, _base_scale(asset.width, asset.height), length)
+    animation = asset.scene.animation if animate else "static"
+    fit = asset.scene.visual_type == "meme"
+    _motion_filter(clip, animation, _base_scale(asset.width, asset.height, fit=fit), length)
 
 
 def _audio_track(audio: ET.Element, audio_path: Path, duration: int) -> None:
@@ -292,8 +330,14 @@ def _build_tree(
     # V2: B-roll.
     v2 = _sub(video, "track")
     file_ids: dict[str, str] = {}
-    for i, (asset, start, end) in enumerate(placements, start=1):
-        _clipitem(v2, i, asset, start, end, file_ids)
+    index = 0
+    for asset, start, end in placements:
+        pieces = _split_for_loop(asset, start, end)
+        # En bucle, la animación reiniciaría a cada vuelta: el GIF ya se mueve solo.
+        animate = len(pieces) == 1
+        for piece_start, piece_end in pieces:
+            index += 1
+            _clipitem(v2, index, asset, piece_start, piece_end, file_ids, animate=animate)
     _sub(v2, "enabled", "TRUE")
     _sub(v2, "locked", "FALSE")
 

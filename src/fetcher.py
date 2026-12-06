@@ -1,12 +1,14 @@
 """Descarga de recursos visuales (memes, imágenes y vídeo stock) para cada escena.
 
-Fuentes:
-- ``meme`` / ``image``: búsqueda de imágenes de DuckDuckGo (``duckduckgo_search``).
-- ``stock_video``: API de vídeos de Pexels (requiere ``PEXELS_API_KEY``); si no hay
-  clave o falla, se recurre automáticamente a la búsqueda de imágenes.
+Para cada escena se recorre la cadena de fuentes de su ``visual_type`` (ver
+:mod:`src.sources`; por defecto ``meme``: Giphy → Klipy → Imgflip → webs de memes
+→ DuckDuckGo) y se descarga el primer candidato válido. Las fuentes que
+necesitan clave y no la tienen en ``.env`` se saltan solas, así que sin ninguna
+clave todo funciona con DuckDuckGo.
 
-Los archivos se nombran ``broll_XXX.ext`` según la posición cronológica de la escena,
-de modo que la numeración coincide siempre con ``scenes.json`` aunque falte alguno.
+Los archivos se nombran ``broll_XXX.ext`` según la posición cronológica de la
+escena, de modo que la numeración coincide siempre con ``scenes.json`` aunque
+falte alguno. Los GIF llegan como MP4 (Premiere los maneja mejor que los .gif).
 """
 
 from __future__ import annotations
@@ -15,16 +17,20 @@ import io
 import json
 import logging
 import os
-import random
-import time
-import warnings
 from pathlib import Path
-from typing import Any, Iterable
 
 import requests
 from PIL import Image
 
 from .models import Asset, Scene
+from .sources import (
+    SOURCE_CLASSES,
+    Candidate,
+    MediaSource,
+    resolve_chain,
+    simplify_query,
+    to_int,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -32,35 +38,10 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
-PEXELS_VIDEO_SEARCH_URL = "https://api.pexels.com/videos/search"
 
 MAX_IMAGE_BYTES = 15 * 1024 * 1024
 MAX_VIDEO_BYTES = 200 * 1024 * 1024
 CHUNK_SIZE = 64 * 1024
-
-DDG_MIN_INTERVAL_SEC = 0.8
-DDG_ATTEMPTS = 2
-DDG_BACKOFF_RANGE_SEC = (2.0, 4.0)
-
-TARGET_VIDEO_HEIGHT = 1920
-MAX_VIDEO_HEIGHT = 2160
-
-# Hosts/títulos típicos de bancos de imágenes con marca de agua.
-BLOCKED_MARKERS: tuple[str, ...] = (
-    "shutterstock",
-    "istockphoto",
-    "gettyimages",
-    "alamy",
-    "dreamstime",
-    "depositphotos",
-    "123rf",
-    "adobestock",
-    "stock.adobe",
-    "vectorstock",
-    "bigstock",
-    "canstockphoto",
-    "watermark",
-)
 
 # Formatos que Premiere importa sin problemas; el resto se convierte a PNG.
 _PASSTHROUGH_FORMATS: dict[str, str] = {"JPEG": ".jpg", "PNG": ".png"}
@@ -69,91 +50,6 @@ _PASSTHROUGH_FORMATS: dict[str, str] = {"JPEG": ".jpg", "PNG": ".png"}
 # --------------------------------------------------------------------------- #
 # Helpers puros (testeables sin red)
 # --------------------------------------------------------------------------- #
-def _to_int(value: Any) -> int | None:
-    """Convierte a entero positivo o devuelve ``None``."""
-    try:
-        number = int(float(value))
-    except (TypeError, ValueError):
-        return None
-    return number if number > 0 else None
-
-
-def is_blocked_candidate(result: dict[str, Any]) -> bool:
-    """Indica si un resultado proviene de un banco con marca de agua."""
-    haystack = " ".join(
-        str(result.get(key, "") or "") for key in ("image", "url", "source", "title")
-    ).lower()
-    return any(marker in haystack for marker in BLOCKED_MARKERS)
-
-
-def rank_candidates(
-    results: Iterable[dict[str, Any]], min_width: int, min_height: int
-) -> list[dict[str, Any]]:
-    """Filtra y ordena resultados de DDG.
-
-    Descarta los que no tienen URL, los de bancos con marca de agua y los que
-    declaran dimensiones menores al mínimo. Ordena primero los verticales y
-    después por área (mayor primero). Sin dimensiones conocidas van al final.
-    """
-    kept: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for result in results:
-        url = str(result.get("image") or "").strip()
-        if not url.startswith(("http://", "https://")) or url in seen:
-            continue
-        if is_blocked_candidate(result):
-            continue
-        width, height = _to_int(result.get("width")), _to_int(result.get("height"))
-        if width is not None and width < min_width:
-            continue
-        if height is not None and height < min_height:
-            continue
-        seen.add(url)
-        kept.append(result)
-
-    def sort_key(result: dict[str, Any]) -> tuple[int, int]:
-        width, height = _to_int(result.get("width")), _to_int(result.get("height"))
-        if width is None or height is None:
-            return (0, 0)
-        portrait = 1 if height >= width else 0
-        return (portrait, width * height)
-
-    return sorted(kept, key=sort_key, reverse=True)
-
-
-def pick_pexels_file(video_files: Iterable[dict[str, Any]]) -> dict[str, Any] | None:
-    """Elige el mejor archivo MP4 de un vídeo de Pexels.
-
-    Prefiere vertical (alto >= ancho), alto más cercano a 1920 y evita > 2160.
-    """
-    candidates: list[tuple[tuple[int, int, int], dict[str, Any]]] = []
-    for entry in video_files:
-        if str(entry.get("file_type", "")).lower() != "video/mp4" or not entry.get("link"):
-            continue
-        width, height = _to_int(entry.get("width")), _to_int(entry.get("height"))
-        if width is None or height is None:
-            continue
-        too_big = 1 if height > MAX_VIDEO_HEIGHT else 0
-        landscape = 1 if height < width else 0
-        distance = abs(height - TARGET_VIDEO_HEIGHT)
-        candidates.append(((too_big, landscape, distance), entry))
-    if not candidates:
-        return None
-    candidates.sort(key=lambda item: item[0])
-    return candidates[0][1]
-
-
-def simplify_query(query: str, max_words: int = 3) -> str:
-    """Reduce la consulta a sus primeras ``max_words`` palabras."""
-    return " ".join(query.split()[:max_words])
-
-
-def meme_query(query: str) -> str:
-    """Añade ``meme`` a la consulta si no lo contiene ya."""
-    query = query.strip()
-    return query if "meme" in query.lower().split() else f"{query} meme".strip()
-
-
 def sniff_media_ext(head: bytes) -> str | None:
     """Detecta la extensión a partir de los *magic bytes*."""
     if head.startswith(b"\xff\xd8\xff"):
@@ -181,18 +77,25 @@ def _is_rejected_content_type(content_type: str, media_kind: str) -> bool:
     return not ctype.startswith(f"{media_kind}/")
 
 
-def _load_ddgs() -> type | None:
-    """Importa ``DDGS`` de ``ddgs`` (sucesor) o del paquete heredado ``duckduckgo_search``."""
+def probe_video(path: Path) -> tuple[int | None, int | None, float | None]:
+    """Devuelve (ancho, alto, duración en s) de un vídeo usando PyAV, o ``None`` si falla."""
     try:
-        from ddgs import DDGS
-    except ImportError:
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", RuntimeWarning)
-                from duckduckgo_search import DDGS
-        except ImportError:
-            return None
-    return DDGS
+        import av
+
+        with av.open(str(path)) as container:
+            stream = container.streams.video[0]
+            width = stream.codec_context.width or None
+            height = stream.codec_context.height or None
+            if stream.duration and stream.time_base:
+                duration = float(stream.duration * stream.time_base)
+            elif container.duration:
+                duration = container.duration / 1_000_000
+            else:
+                duration = None
+            return width, height, duration
+    except Exception as exc:  # noqa: BLE001 - PyAV ausente o archivo raro
+        logger.debug("No se pudo analizar %s: %s", path, exc)
+        return None, None, None
 
 
 # --------------------------------------------------------------------------- #
@@ -214,11 +117,9 @@ class AssetFetcher:
         timeout: float = 20.0,
         max_candidates: int = 12,
     ) -> None:
+        self._load_dotenv()
         self.assets_dir = Path(assets_dir)
         self.assets_dir.mkdir(parents=True, exist_ok=True)
-        if pexels_api_key is None:
-            pexels_api_key = self._load_env_key()
-        self.pexels_api_key = pexels_api_key.strip() if pexels_api_key and pexels_api_key.strip() else None
         self.min_width = min_width
         self.min_height = min_height
         self.timeout = timeout
@@ -231,17 +132,40 @@ class AssetFetcher:
                 "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
             }
         )
-        self._last_ddg_call = 0.0
+        self._sources: dict[str, MediaSource] = {}
+        self._failed_sources: set[str] = set()
+        if pexels_api_key is not None:
+            self._source("pexels").api_key = pexels_api_key.strip()
+        self._log_available_sources()
 
     @staticmethod
-    def _load_env_key() -> str | None:
+    def _load_dotenv() -> None:
         try:
             from dotenv import load_dotenv
 
             load_dotenv()
         except ImportError:  # pragma: no cover - dependencia opcional
             logger.debug("python-dotenv no disponible; se usa solo el entorno")
-        return os.environ.get("PEXELS_API_KEY") or None
+
+    def _source(self, name: str) -> MediaSource:
+        if name not in self._sources:
+            source = SOURCE_CLASSES[name](self.session, self.timeout, self.max_candidates)
+            # Las imágenes generales usan el mínimo del fetcher; las de memes/GIF el suyo.
+            if source.min_width >= 600:
+                source.min_width, source.min_height = self.min_width, self.min_height
+            self._sources[name] = source
+        return self._sources[name]
+
+    def _log_available_sources(self) -> None:
+        for visual_type in ("meme", "image", "stock_video"):
+            chain = resolve_chain(visual_type)
+            active = [n for n in chain if self._source(n).available]
+            skipped = [n for n in chain if not self._source(n).available]
+            message = f"Fuentes {visual_type}: {' -> '.join(active) or '(ninguna)'}"
+            if skipped:
+                keys = sorted({self._source(n).env_key or "" for n in skipped})
+                message += f"  (sin clave: {', '.join(skipped)}; añade {', '.join(keys)} en .env)"
+            logger.info(message)
 
     # ------------------------------------------------------------------ API
     def fetch_all(self, scenes: list[Scene]) -> list[Asset]:
@@ -265,104 +189,97 @@ class AssetFetcher:
                 continue
             assets.append(asset)
             logger.info(
-                '[%d/%d] %s: "%s" -> %s',
-                index, total, scene.visual_type, scene.search_query, asset.path.name,
+                '[%d/%d] %s: "%s" -> %s (%s)',
+                index, total, scene.visual_type, scene.search_query,
+                asset.path.name, asset.extra.get("provider", "?"),
             )
         self._write_manifest(assets, missing)
         return assets
 
     def fetch_scene(self, scene: Scene, index: int) -> Asset | None:
-        """Obtiene el recurso de una escena; ``None`` si no se encontró nada."""
+        """Obtiene el recurso de una escena; ``None`` si ninguna fuente dio resultado."""
         query = scene.search_query.strip() or scene.text_segment.strip()
         if not query:
             logger.warning("Escena %s sin search_query; se omite", scene.id)
             return None
 
-        if scene.visual_type == "stock_video":
-            if self.pexels_api_key:
-                for attempt_query in self._query_variants(query):
-                    asset = self._fetch_pexels_video(scene, index, attempt_query)
-                    if asset is not None:
-                        return asset
-                logger.info("Pexels sin resultados para %r; se usa búsqueda de imágenes", query)
-            else:
-                logger.info("Sin PEXELS_API_KEY; escena %s usa búsqueda de imágenes", scene.id)
-            return self._fetch_ddg_with_fallback(scene, index, query, size="Large")
+        for name in resolve_chain(scene.visual_type):
+            source = self._source(name)
+            if not source.available or name in self._failed_sources:
+                continue
+            for attempt_query in self._query_variants(query):
+                try:
+                    candidates = source.search(attempt_query, scene.visual_type)
+                except requests.HTTPError as exc:
+                    status = exc.response.status_code if exc.response is not None else None
+                    if status in (401, 403):
+                        # Clave inválida: no tiene sentido volver a intentarlo en esta ejecución.
+                        logger.warning("%s rechazó la clave (HTTP %s); se desactiva", name, status)
+                        self._failed_sources.add(name)
+                    else:
+                        logger.warning("%s falló para %r: %s", name, attempt_query, exc)
+                    break
+                except (requests.RequestException, ValueError) as exc:
+                    logger.warning("%s falló para %r: %s", name, attempt_query, exc)
+                    break
+                asset = self._download_first(scene, index, candidates, attempt_query, source)
+                if asset is not None:
+                    return asset
+                logger.debug("%s: ningún candidato válido para %r", name, attempt_query)
+        return None
 
-        if scene.visual_type == "meme":
-            return self._fetch_ddg_with_fallback(scene, index, query, size=None, meme=True)
-        return self._fetch_ddg_with_fallback(scene, index, query, size="Large")
-
-    # -------------------------------------------------------------- DDG path
+    # ------------------------------------------------------------ descarga
     @staticmethod
     def _query_variants(query: str) -> list[str]:
         simple = simplify_query(query)
         return [query] if simple == query else [query, simple]
 
-    def _fetch_ddg_with_fallback(
-        self, scene: Scene, index: int, query: str, size: str | None, meme: bool = False
+    def _download_first(
+        self,
+        scene: Scene,
+        index: int,
+        candidates: list[Candidate],
+        query: str,
+        source: MediaSource,
     ) -> Asset | None:
-        for attempt_query in self._query_variants(query):
-            final_query = meme_query(attempt_query) if meme else attempt_query
-            results = self._search_images(final_query, size)
-            for candidate in rank_candidates(results, self.min_width, self.min_height):
-                url = str(candidate["image"])
-                try:
-                    path, width, height = self._download_image(url, index)
-                except (DownloadError, requests.RequestException, OSError) as exc:
-                    logger.debug("Candidato descartado %s: %s", url, exc)
-                    continue
-                return Asset(
-                    scene=scene,
-                    path=path,
-                    media_kind="image",
-                    width=width,
-                    height=height,
-                    source_url=url,
-                    extra={
-                        "provider": "duckduckgo",
-                        "query": final_query,
-                        "page_url": candidate.get("url", ""),
-                        "title": candidate.get("title", ""),
-                    },
-                )
-            logger.debug("Ningún candidato válido para %r", final_query)
+        for candidate in candidates:
+            try:
+                if candidate.media_kind == "video":
+                    path, width, height, duration = self._download_video(candidate, index)
+                else:
+                    path, width, height = self._download_image(
+                        candidate.url, index, source.min_width, source.min_height
+                    )
+                    duration = None
+            except (DownloadError, requests.RequestException, OSError) as exc:
+                logger.debug("Candidato descartado %s: %s", candidate.url, exc)
+                continue
+            extra = {
+                "provider": candidate.provider,
+                "query": query,
+                "page_url": candidate.page_url,
+                "title": candidate.title,
+                **candidate.extra,
+            }
+            if duration:
+                extra["duration_sec"] = round(duration, 3)
+            return Asset(
+                scene=scene,
+                path=path,
+                media_kind=candidate.media_kind,
+                width=width,
+                height=height,
+                source_url=candidate.url,
+                extra=extra,
+            )
         return None
 
-    def _search_images(self, query: str, size: str | None) -> list[dict[str, Any]]:
-        """Consulta DDG con reintentos y espaciado de cortesía."""
-        ddgs_cls = _load_ddgs()
-        if ddgs_cls is None:
-            logger.error("Instala 'ddgs' (o 'duckduckgo-search') para buscar imágenes")
-            return []
-        options: dict[str, Any] = {
-            "region": "wt-wt",
-            "safesearch": "moderate",
-            "max_results": self.max_candidates,
-        }
-        if size:
-            options["size"] = size
-
-        for attempt in range(1, DDG_ATTEMPTS + 1):
-            wait = DDG_MIN_INTERVAL_SEC - (time.monotonic() - self._last_ddg_call)
-            if wait > 0:
-                time.sleep(wait)
-            try:
-                # Consulta posicional: compatible con ``ddgs`` (query) y
-                # ``duckduckgo_search`` (keywords).
-                return list(ddgs_cls().images(query, **options) or [])
-            except Exception as exc:  # RatelimitException, timeouts, etc.
-                logger.warning(
-                    "DDG falló para %r (intento %d/%d): %s", query, attempt, DDG_ATTEMPTS, exc
-                )
-                if attempt < DDG_ATTEMPTS:
-                    time.sleep(random.uniform(*DDG_BACKOFF_RANGE_SEC) * attempt)
-            finally:
-                self._last_ddg_call = time.monotonic()
-        return []
-
-    def _download_image(self, url: str, index: int) -> tuple[Path, int, int]:
+    def _download_image(
+        self, url: str, index: int, min_width: int | None = None, min_height: int | None = None
+    ) -> tuple[Path, int, int]:
         """Descarga, valida y normaliza una imagen. Devuelve (ruta, ancho, alto)."""
+        min_width = self.min_width if min_width is None else min_width
+        min_height = self.min_height if min_height is None else min_height
         part = self._part_path(index)
         try:
             head = self._stream_to_file(url, part, "image", MAX_IMAGE_BYTES)
@@ -373,7 +290,7 @@ class AssetFetcher:
                 img.verify()
             with Image.open(part) as img:
                 width, height = img.size
-                if width < self.min_width or height < self.min_height:
+                if width < min_width or height < min_height:
                     raise DownloadError(f"imagen demasiado pequeña ({width}x{height})")
                 fmt = (img.format or "").upper()
                 ext = _PASSTHROUGH_FORMATS.get(fmt)
@@ -397,64 +314,33 @@ class AssetFetcher:
             part.unlink(missing_ok=True)
             raise
 
+    def _download_video(
+        self, candidate: Candidate, index: int
+    ) -> tuple[Path, int | None, int | None, float | None]:
+        """Descarga un MP4 y obtiene sus dimensiones y duración reales con PyAV."""
+        part = self._part_path(index)
+        try:
+            head = self._stream_to_file(candidate.url, part, "video", MAX_VIDEO_BYTES)
+            if sniff_media_ext(head) != ".mp4":
+                raise DownloadError("el contenido no es MP4")
+            width, height, duration = probe_video(part)
+            final = self._final_path(index, ".mp4")
+            os.replace(part, final)
+        except Exception:
+            part.unlink(missing_ok=True)
+            raise
+        return (
+            final,
+            width or candidate.width,
+            height or candidate.height,
+            duration or candidate.duration_sec,
+        )
+
     @staticmethod
     def _has_alpha(img: Image.Image) -> bool:
         return img.mode in ("RGBA", "LA", "PA") or (
             img.mode == "P" and "transparency" in img.info
         )
-
-    # ----------------------------------------------------------- Pexels path
-    def _fetch_pexels_video(self, scene: Scene, index: int, query: str) -> Asset | None:
-        try:
-            response = self.session.get(
-                PEXELS_VIDEO_SEARCH_URL,
-                headers={"Authorization": self.pexels_api_key or ""},
-                params={
-                    "query": query,
-                    "orientation": "portrait",
-                    "per_page": self.max_candidates,
-                    "size": "medium",
-                },
-                timeout=self.timeout,
-            )
-            response.raise_for_status()
-            videos = response.json().get("videos", []) or []
-        except (requests.RequestException, ValueError) as exc:
-            logger.warning("Pexels falló para %r: %s", query, exc)
-            return None
-
-        for video in videos:
-            chosen = pick_pexels_file(video.get("video_files", []) or [])
-            if chosen is None:
-                continue
-            link = str(chosen["link"])
-            part = self._part_path(index)
-            try:
-                head = self._stream_to_file(link, part, "video", MAX_VIDEO_BYTES)
-                if sniff_media_ext(head) != ".mp4":
-                    raise DownloadError("el contenido no es MP4")
-                final = self._final_path(index, ".mp4")
-                os.replace(part, final)
-            except (DownloadError, requests.RequestException, OSError) as exc:
-                part.unlink(missing_ok=True)
-                logger.debug("Vídeo descartado %s: %s", link, exc)
-                continue
-            return Asset(
-                scene=scene,
-                path=final,
-                media_kind="video",
-                width=_to_int(chosen.get("width")),
-                height=_to_int(chosen.get("height")),
-                source_url=link,
-                extra={
-                    "provider": "pexels",
-                    "query": query,
-                    "page_url": video.get("url", ""),
-                    "duration": video.get("duration"),
-                    "author": (video.get("user") or {}).get("name", ""),
-                },
-            )
-        return None
 
     # ---------------------------------------------------------------- común
     def _stream_to_file(self, url: str, dest: Path, media_kind: str, max_bytes: int) -> bytes:
@@ -464,7 +350,7 @@ class AssetFetcher:
             content_type = response.headers.get("Content-Type", "")
             if _is_rejected_content_type(content_type, media_kind):
                 raise DownloadError(f"Content-Type no válido: {content_type!r}")
-            declared = _to_int(response.headers.get("Content-Length"))
+            declared = to_int(response.headers.get("Content-Length"))
             if declared is not None and declared > max_bytes:
                 raise DownloadError(f"archivo demasiado grande ({declared} bytes)")
 
@@ -499,7 +385,12 @@ class AssetFetcher:
         manifest_path = self.assets_dir.parent / "assets.json"
         payload = {
             "assets": [
-                {**asset.to_dict(), "provider": asset.extra.get("provider", "")}
+                {
+                    **asset.to_dict(),
+                    "provider": asset.extra.get("provider", ""),
+                    "page_url": asset.extra.get("page_url", ""),
+                    "duration_sec": asset.extra.get("duration_sec"),
+                }
                 for asset in assets
             ],
             "missing_scene_ids": missing,

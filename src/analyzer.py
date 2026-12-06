@@ -43,6 +43,16 @@ def _is_transient(exc: Exception) -> bool:
     return not isinstance(exc, openai.OpenAIError)
 
 
+def _is_json_generation_error(exc: Exception) -> bool:
+    """400 del proveedor porque el modelo generó JSON inválido (p. ej. ``json_validate_failed`` de Groq)."""
+    import openai
+
+    if not isinstance(exc, openai.BadRequestError):
+        return False
+    detail = f"{exc} {getattr(exc, 'body', '')}".lower()
+    return "json_validate_failed" in detail or "failed to validate json" in detail or "failed_generation" in detail
+
+
 def _retry_delay(exc: Exception | None, attempt: int) -> float:
     """Espera antes de reintentar; más larga en 429 (los niveles gratuitos limitan por minuto)."""
     import openai
@@ -137,6 +147,14 @@ class LLMProvider(ABC):
                 if fatal is not None:
                     raise fatal from exc
                 if self._handle_model_not_found(exc):
+                    continue
+                if _is_json_generation_error(exc):
+                    # Groq valida el JSON en el servidor y devuelve 400 si el
+                    # modelo lo generó mal: es un fallo puntual, se reintenta.
+                    last_exc = ValueError(f"JSON inválido generado por el modelo: {exc}")
+                    logger.warning("Intento %d/%d: el modelo generó JSON inválido", attempt, MAX_RETRIES)
+                    if attempt < MAX_RETRIES:
+                        time.sleep(1.5 * attempt)
                     continue
                 if not _is_transient(exc):
                     raise RuntimeError(f"Error de la API de {self.name} ({self.model}): {exc}") from exc
@@ -506,6 +524,7 @@ TIPO VISUAL ("visual_type"):
 - "stock_video": acciones genéricas, ambientes, conceptos abstractos.
 
 BÚSQUEDA ("search_query"): SIEMPRE EN INGLÉS, 2 a 6 palabras, concreta y fácil de encontrar en un buscador de imágenes / bancos de video (ej.: "elon musk smiling", "crowded tokyo street night", "surprised pikachu meme").
+- Para "meme": si encaja un meme o GIF de reacción conocido de internet, usa su nombre canónico (ej.: "this is fine dog", "drake hotline bling", "surprised pikachu", "distracted boyfriend", "waiting skeleton", "michael scott no"). Si no, describe la reacción como se buscaría en GIPHY (ej.: "facepalm", "mind blown", "slow clap").
 
 ANIMACIÓN ("animation"): uno de "zoom_in", "zoom_out", "pan_left", "static". Varíalas; evita repetir la misma en escenas consecutivas.
 
