@@ -23,12 +23,37 @@ SCENES_FILENAME = "scenes.json"
 CHUNK_SIZE = 40
 MAX_RETRIES = 3
 MIN_SCENE_SEC = 0.3
+MAX_GAP_FILL_SEC = 2.0
 
 _JSON_BLOCK_RE = re.compile(r"\{.*\}", re.DOTALL)
 
 
 class LLMResponseError(RuntimeError):
     """El LLM respondió, pero no se obtuvo JSON válido tras los reintentos."""
+
+
+def _is_transient(exc: Exception) -> bool:
+    """Errores que merece la pena reintentar: red, timeouts, 429 y 5xx."""
+    import openai
+
+    if isinstance(exc, (openai.APIConnectionError, openai.APITimeoutError, openai.RateLimitError)):
+        return True
+    if isinstance(exc, openai.APIStatusError):
+        return exc.status_code >= 500
+    return not isinstance(exc, openai.OpenAIError)
+
+
+def _retry_delay(exc: Exception | None, attempt: int) -> float:
+    """Espera antes de reintentar; más larga en 429 (los niveles gratuitos limitan por minuto)."""
+    import openai
+
+    if isinstance(exc, openai.RateLimitError):
+        retry_after = exc.response.headers.get("retry-after") if exc.response is not None else None
+        try:
+            return min(max(float(retry_after), 5.0), 90.0) if retry_after else 20.0 * attempt
+        except ValueError:
+            return 20.0 * attempt
+    return 1.5 * attempt
 
 
 # --------------------------------------------------------------------------- #
@@ -111,13 +136,60 @@ class LLMProvider(ABC):
                 fatal = self._translate_error(exc)
                 if fatal is not None:
                     raise fatal from exc
+                if self._handle_model_not_found(exc):
+                    continue
+                if not _is_transient(exc):
+                    raise RuntimeError(f"Error de la API de {self.name} ({self.model}): {exc}") from exc
                 last_exc = exc
                 logger.warning("Intento %d/%d falló: %s", attempt, MAX_RETRIES, exc)
             if attempt < MAX_RETRIES:
-                time.sleep(1.5 * attempt)
+                time.sleep(_retry_delay(last_exc, attempt))
+        if last_exc is not None and not isinstance(last_exc, (json.JSONDecodeError, ValueError)):
+            # Errores de red / cuota persistentes: abortar en vez de generar B-roll sin sentido.
+            raise RuntimeError(
+                f"No se pudo contactar con {self.name} ({self.model}) tras {MAX_RETRIES} intentos: {last_exc}"
+            ) from last_exc
         raise LLMResponseError(
             f"El LLM ({self.name}/{self.model}) no devolvió JSON válido tras {MAX_RETRIES} intentos: {last_exc}"
         )
+
+    # Modelos alternativos, por orden de preferencia, si el configurado desaparece.
+    PREFERRED_MODELS: tuple[str, ...] = ()
+    # Variable de .env con la que el usuario fija el modelo (para los mensajes).
+    MODEL_ENV_VAR: str = ""
+
+    def _pick_fallback_model(self, available: set[str]) -> str | None:
+        """Elige un modelo alternativo entre los disponibles; las subclases pueden ampliarlo."""
+        for candidate in self.PREFERRED_MODELS:
+            if candidate in available and candidate != self.model:
+                return candidate
+        return None
+
+    def _handle_model_not_found(self, exc: Exception) -> bool:
+        """Si el proveedor retiró el modelo, cambia a uno disponible (una sola vez)."""
+        import openai
+
+        if not isinstance(exc, openai.NotFoundError) or getattr(self, "_model_switched", False):
+            return False
+        self._model_switched = True
+        try:
+            # Gemini devuelve ids con prefijo "models/"; se normalizan.
+            available = {m.id.removeprefix("models/") for m in self.client.models.list().data}
+        except Exception as list_exc:  # noqa: BLE001
+            logger.debug("No se pudo listar los modelos de %s: %s", self.name, list_exc)
+            return False
+        candidate = self._pick_fallback_model(available)
+        if candidate:
+            logger.warning(
+                "%s ya no ofrece '%s'; usando '%s' (fíjalo con %s en .env)",
+                self.name, self.model, candidate, self.MODEL_ENV_VAR or "la variable del modelo",
+            )
+            self.model = candidate
+            return True
+        raise RuntimeError(
+            f"{self.name} no ofrece el modelo '{self.model}'. Modelos disponibles: "
+            f"{', '.join(sorted(available))}. Elige uno con {self.MODEL_ENV_VAR} en .env."
+        ) from exc
 
 
 class GroqProvider(LLMProvider):
@@ -125,7 +197,17 @@ class GroqProvider(LLMProvider):
 
     name = "groq"
     DEFAULT_BASE_URL = "https://api.groq.com/openai/v1"
-    DEFAULT_MODEL = "llama-3.3-70b-versatile"
+    # llama-3.3-70b-versatile fue retirado de Groq; gpt-oss-120b da muy buenos
+    # resultados en español y corrige nombres propios mal transcritos.
+    DEFAULT_MODEL = "openai/gpt-oss-120b"
+    # Orden de preferencia si el modelo configurado deja de existir.
+    PREFERRED_MODELS = (
+        "openai/gpt-oss-120b",
+        "qwen/qwen3.8-27b",
+        "llama-3.3-70b-versatile",
+        "openai/gpt-oss-20b",
+    )
+    MODEL_ENV_VAR = "GROQ_MODEL"
 
     def __init__(self) -> None:
         from dotenv import load_dotenv
@@ -136,7 +218,7 @@ class GroqProvider(LLMProvider):
             raise RuntimeError(
                 "Falta la variable de entorno GROQ_API_KEY. Créala en tu archivo .env "
                 "(GROQ_API_KEY=gsk_...) u obtén una clave en https://console.groq.com/keys. "
-                "Como alternativa, usa el modo local (--llm local) con Ollama."
+                "Como alternativa, usa el modo local (--provider local) con Ollama."
             )
         super().__init__(
             base_url=self.DEFAULT_BASE_URL,
@@ -149,6 +231,67 @@ class GroqProvider(LLMProvider):
 
         if isinstance(exc, openai.AuthenticationError):
             return RuntimeError("GROQ_API_KEY inválida o revocada. Revisa tu archivo .env.")
+        return None
+
+
+class GeminiProvider(LLMProvider):
+    """Proveedor en la nube con nivel gratuito (Google Gemini, endpoint compatible con OpenAI)."""
+
+    name = "gemini"
+    DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+    # Alias que Google mantiene apuntando al Flash más reciente: sobrevive a
+    # las retiradas de versiones concretas.
+    DEFAULT_MODEL = "gemini-flash-latest"
+    PREFERRED_MODELS = ("gemini-flash-latest", "gemini-2.5-flash")
+    MODEL_ENV_VAR = "GEMINI_MODEL"
+    _EXCLUDED = ("lite", "image", "tts", "audio", "live", "embedding", "preview", "exp")
+
+    def __init__(self) -> None:
+        from dotenv import load_dotenv
+
+        load_dotenv()
+        api_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
+        if not api_key:
+            raise RuntimeError(
+                "Falta GEMINI_API_KEY en .env. Créala gratis en "
+                "https://aistudio.google.com/apikey (inicia sesión con tu cuenta de Google)."
+            )
+        super().__init__(
+            base_url=self.DEFAULT_BASE_URL,
+            model=os.getenv("GEMINI_MODEL", self.DEFAULT_MODEL),
+            api_key=api_key,
+        )
+
+    def _pick_fallback_model(self, available: set[str]) -> str | None:
+        preferred = super()._pick_fallback_model(available)
+        if preferred:
+            return preferred
+        # Si no, el Flash estable de versión más alta (p. ej. gemini-3.8-flash).
+        flashes = [
+            m for m in available
+            if m.startswith("gemini-") and "flash" in m and not any(x in m for x in self._EXCLUDED)
+        ]
+
+        def version(model_id: str) -> tuple[int, ...]:
+            match = re.match(r"gemini-(\d+(?:\.\d+)*)", model_id)
+            return tuple(int(p) for p in match.group(1).split(".")) if match else (0,)
+
+        flashes = [m for m in flashes if m != self.model]
+        return max(flashes, key=version) if flashes else None
+
+    def _translate_error(self, exc: Exception) -> Exception | None:
+        import openai
+
+        if isinstance(exc, (openai.AuthenticationError, openai.PermissionDeniedError)):
+            return RuntimeError("GEMINI_API_KEY inválida o sin permisos. Revisa tu archivo .env.")
+        if isinstance(exc, openai.BadRequestError):
+            # Gemini devuelve 400 (no 401) con el detalle solo en el cuerpo.
+            detail = f"{exc} {exc.body}".lower()
+            if "api key" in detail or "api_key" in detail:
+                return RuntimeError(
+                    "GEMINI_API_KEY inválida. Revisa tu archivo .env "
+                    "(créala en https://aistudio.google.com/apikey)."
+                )
         return None
 
 
@@ -188,14 +331,159 @@ class OllamaProvider(LLMProvider):
         return None
 
 
+SCENES_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "scenes": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer"},
+                    "text_segment": {"type": "string"},
+                    "start_sec": {"type": "number"},
+                    "end_sec": {"type": "number"},
+                    "visual_type": {"type": "string", "enum": ["meme", "image", "stock_video"]},
+                    "search_query": {"type": "string"},
+                    "animation": {"type": "string", "enum": list(ANIMATIONS)},
+                },
+                "required": [
+                    "id", "text_segment", "start_sec", "end_sec",
+                    "visual_type", "search_query", "animation",
+                ],
+            },
+        }
+    },
+    "required": ["scenes"],
+}
+
+
+class ClaudeCodeProvider(LLMProvider):
+    """Proveedor que usa la CLI de Claude Code en modo no interactivo (``claude -p``).
+
+    Consume el plan de Claude (Pro/Max) con el que se inició sesión en Claude
+    Code, no una API key. Se ejecuta sin herramientas, sin MCP y sin guardar la
+    sesión, y la salida se valida contra ``SCENES_JSON_SCHEMA``.
+    """
+
+    name = "claude-code"
+    DEFAULT_MODEL = "sonnet"  # alias: la última versión de Sonnet
+    TIMEOUT_SEC = 300
+
+    def __init__(self) -> None:
+        import shutil
+
+        from dotenv import load_dotenv
+
+        load_dotenv()
+        executable = os.getenv("CLAUDE_CODE_BIN") or shutil.which("claude")
+        if not executable:
+            raise RuntimeError(
+                "No se encontró la CLI 'claude'. Instala Claude Code "
+                "(https://claude.com/claude-code), ejecuta 'claude' una vez para iniciar "
+                "sesión, o define CLAUDE_CODE_BIN en .env con la ruta al ejecutable."
+            )
+        self.executable = executable
+        super().__init__(
+            base_url="claude-cli",
+            model=os.getenv("CLAUDE_CODE_MODEL", self.DEFAULT_MODEL),
+            api_key="",
+        )
+
+    def complete_json(self, system: str, user: str) -> dict[str, Any]:
+        import subprocess
+        import tempfile
+
+        cmd = [
+            self.executable, "-p",
+            "--output-format", "json",
+            "--no-session-persistence",
+            "--tools", "",
+            "--strict-mcp-config",
+            "--model", self.model,
+            "--system-prompt", system,
+            "--json-schema", json.dumps(SCENES_JSON_SCHEMA),
+        ]
+        last_error = ""
+        for attempt in range(1, MAX_RETRIES + 1):
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    input=user,  # por stdin: evita el límite de longitud de la línea de comandos
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=self.TIMEOUT_SEC,
+                    # Carpeta neutra: que no cargue el CLAUDE.md de ningún proyecto.
+                    cwd=tempfile.gettempdir(),
+                )
+            except subprocess.TimeoutExpired:
+                last_error = f"sin respuesta en {self.TIMEOUT_SEC} s"
+                logger.warning("Intento %d/%d: Claude Code %s", attempt, MAX_RETRIES, last_error)
+                continue
+
+            try:
+                payload = json.loads(proc.stdout)
+            except json.JSONDecodeError:
+                payload = None
+            if not isinstance(payload, dict):
+                detail = (proc.stderr or proc.stdout).strip()[:500]
+                if any(k in detail.lower() for k in ("login", "log in", "not authenticated", "/login")):
+                    raise RuntimeError(
+                        "Claude Code no tiene sesión iniciada. Abre una terminal, ejecuta "
+                        "'claude' y usa /login con tu cuenta Pro/Max."
+                    )
+                last_error = f"salida inesperada (código {proc.returncode}): {detail}"
+                logger.warning("Intento %d/%d: Claude Code %s", attempt, MAX_RETRIES, last_error)
+                continue
+
+            if payload.get("is_error"):
+                message = str(payload.get("result") or payload.get("subtype") or "error desconocido")
+                lowered = message.lower()
+                if "login" in lowered or "auth" in lowered:
+                    raise RuntimeError(
+                        f"Claude Code no puede autenticarse ({message}). Ejecuta 'claude' y usa /login."
+                    )
+                if "limit" in lowered or "usage" in lowered:
+                    raise RuntimeError(
+                        f"Claude Code alcanzó el límite de uso del plan ({message}). "
+                        "Espera al reinicio o usa --provider cloud / local."
+                    )
+                last_error = message
+                logger.warning("Intento %d/%d: Claude Code devolvió error: %s", attempt, MAX_RETRIES, message)
+                continue
+
+            structured = payload.get("structured_output")
+            if isinstance(structured, dict):
+                return structured
+            try:
+                return self._parse_json(str(payload.get("result") or ""))
+            except (json.JSONDecodeError, ValueError) as exc:
+                last_error = str(exc)
+                logger.warning("Intento %d/%d: JSON inválido de Claude Code (%s)", attempt, MAX_RETRIES, exc)
+        raise LLMResponseError(
+            f"Claude Code ({self.model}) no devolvió JSON válido tras {MAX_RETRIES} intentos: {last_error}"
+        )
+
+
+PROVIDER_CHOICES: tuple[str, ...] = ("cloud", "gemini", "local", "claude")
+
+
 def get_provider(name: str) -> LLMProvider:
-    """Fábrica de proveedores: 'cloud' -> Groq, 'local' -> Ollama."""
+    """Fábrica: 'cloud' -> Groq, 'gemini' -> Google Gemini, 'local' -> Ollama, 'claude' -> Claude Code."""
     key = name.strip().lower()
     if key in ("cloud", "groq"):
         return GroqProvider()
+    if key in ("gemini", "google"):
+        return GeminiProvider()
     if key in ("local", "ollama"):
         return OllamaProvider()
-    raise ValueError(f"Proveedor LLM desconocido: {name!r} (usa 'cloud' o 'local')")
+    if key in ("claude", "claude-code", "claude_code"):
+        return ClaudeCodeProvider()
+    raise ValueError(
+        f"Proveedor LLM desconocido: {name!r} (usa 'cloud', 'gemini', 'local' o 'claude')"
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -309,6 +597,13 @@ def normalize_scenes(raw: list[dict[str, Any]], segments: list[Segment]) -> list
         if scene.end_sec - scene.start_sec < MIN_SCENE_SEC:
             continue
         result.append(scene)
+
+    # Rellena las pausas cortas entre escenas (silencios entre frases) para que
+    # el B-roll en V2 no deje ver V1 durante fracciones de segundo.
+    for current, nxt in zip(result, result[1:]):
+        gap = nxt.start_sec - current.end_sec
+        if 0 < gap <= MAX_GAP_FILL_SEC:
+            current.end_sec = nxt.start_sec
 
     for idx, scene in enumerate(result, start=1):
         scene.id = idx

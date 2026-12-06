@@ -40,9 +40,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--provider",
-        choices=("cloud", "local"),
+        choices=("cloud", "gemini", "local", "claude"),
         default="cloud",
-        help="cloud = Groq (llama-3.3-70b), local = Ollama (qwen2.5:7b).",
+        help=(
+            "cloud = Groq (gpt-oss-120b, gratis), gemini = Google Gemini Flash (gratis), "
+            "local = Ollama (qwen2.5:7b), claude = Claude Code con tu plan Pro/Max."
+        ),
     )
     parser.add_argument(
         "--whisper-model",
@@ -95,7 +98,10 @@ def run(argv: list[str] | None = None) -> int:
     )
     # Silencia librerías ruidosas salvo en modo verbose.
     if not args.verbose:
-        for noisy in ("httpx", "httpcore", "urllib3", "faster_whisper", "primp", "ddgs", "duckduckgo_search"):
+        for noisy in (
+            "httpx", "httpx2", "httpcore", "urllib3", "openai",
+            "faster_whisper", "primp", "ddgs", "duckduckgo_search",
+        ):
             logging.getLogger(noisy).setLevel(logging.WARNING)
 
     load_dotenv()
@@ -139,8 +145,13 @@ def run(argv: list[str] | None = None) -> int:
     logger.info("      %d escenas", len(scenes))
 
     # 3) Descarga de recursos
-    logger.info("[3/4] Descargando recursos en %s", output / "assets")
-    assets = AssetFetcher(output / "assets").fetch_all(scenes)
+    assets_dir = output / "assets"
+    logger.info("[3/4] Descargando recursos en %s", assets_dir)
+    # Se descarga todo de nuevo: se eliminan B-rolls de ejecuciones anteriores
+    # para que no queden archivos huérfanos con otra numeración.
+    for old in assets_dir.glob("broll_*.*"):
+        old.unlink(missing_ok=True)
+    assets = AssetFetcher(assets_dir).fetch_all(scenes)
     logger.info("      %d/%d recursos descargados", len(assets), len(scenes))
     if not assets:
         logger.error("No se pudo descargar ningún recurso; no se genera timeline.xml.")

@@ -1,13 +1,13 @@
 # auto-broll
 
-Complemento de **LaFe-tool**: toma el audio de locución (`.mp3` / `.wav`), obtiene los tiempos exactos con `faster-whisper`, pide a un LLM (Groq o Ollama) qué B-roll poner en cada momento, descarga los recursos (memes, imágenes y video stock) y exporta un `timeline.xml` (XMEML v4) para Premiere Pro, en una secuencia vertical **1080x1920 a 30 fps**, con los clips en la pista **V2**.
+Complemento de **LaFe-tool**: toma el audio de locución (`.mp3` / `.wav`), obtiene los tiempos exactos con `faster-whisper`, pide a un LLM (Groq, Gemini, Ollama o Claude Code) qué B-roll poner en cada momento, descarga los recursos (memes, imágenes y video stock) y exporta un `timeline.xml` (XMEML v4) para Premiere Pro, en una secuencia vertical **1080x1920 a 30 fps**, con los clips en la pista **V2**.
 
 No renderiza video: el render con subtítulos lo hace LaFe-tool y el ensamblaje final se hace en Premiere.
 
 ```
 audio ─► transcriber ─► transcript.json
           (+ guion .txt opcional)
-      ─► analyzer (Groq | Ollama) ─► scenes.json
+      ─► analyzer (Groq | Gemini | Ollama | Claude Code) ─► scenes.json
       ─► fetcher  (DuckDuckGo | Pexels) ─► assets/broll_001.jpg …
       ─► exporter ─► timeline.xml
 ```
@@ -21,17 +21,40 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 Copy-Item .env.example .env
-notepad .env   # pega tu GROQ_API_KEY (y PEXELS_API_KEY si la tienes)
+notepad .env   # pega tu GROQ_API_KEY (y GEMINI_API_KEY / PEXELS_API_KEY si las tienes)
 ```
 
 > Si PowerShell bloquea `Activate.ps1`, ejecuta: `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
 
 **GPU (opcional):** si hay CUDA disponible, faster-whisper la usa sola (`float16`). Si no, usa la CPU con `int8`.
 
-**Modo local (opcional):** instala [Ollama](https://ollama.com) y descarga el modelo:
+## Proveedores de IA (`--provider`)
+
+| Opción | Motor | Coste | Calidad | Requisitos |
+|---|---|---|---|---|
+| `cloud` (por defecto) | Groq · `openai/gpt-oss-120b` | Gratis, con límite diario | Muy buena | `GROQ_API_KEY` en `.env` |
+| `gemini` | Google · `gemini-flash-latest` | Gratis, con límites por minuto y por día | Muy buena | `GEMINI_API_KEY` en `.env` ([créala aquí](https://aistudio.google.com/apikey)) |
+| `local` | Ollama · `qwen2.5:7b` | Gratis y sin límite | Aceptable (modelo pequeño) | Ollama instalado; mejor con GPU |
+| `claude` | Claude Code · `sonnet` | Gasta el uso de tu plan Pro/Max | La mejor (más escenas y más variadas) | Claude Code instalado y con sesión iniciada |
+
+- **Ollama:** instala [Ollama](https://ollama.com) y ejecuta `ollama pull qwen2.5:7b`.
+- **Claude Code:** ejecuta `claude` una vez y usa `/login` con tu cuenta Pro/Max. auto-broll lo llama en modo no interactivo (`claude -p`), sin herramientas ni MCP y sin guardar la sesión. Para cambiar de modelo, pon `CLAUDE_CODE_MODEL=opus` o `haiku` en `.env`.
+- **Gemini:** crea la clave gratis en Google AI Studio. En el nivel gratuito, Google puede usar tus peticiones para mejorar sus productos. Es un buen respaldo cuando se acaba el límite diario de Groq.
+- **Groq y Gemini** retiran modelos de vez en cuando. Si el modelo configurado ya no existe, auto-broll elige otro disponible y te avisa. Para fijar uno concreto, usa `GROQ_MODEL` o `GEMINI_MODEL` en `.env`.
+
+## Lanzador con doble clic (Windows)
+
+`run_auto_broll.ps1` abre un selector para el audio y otro para el guion (puedes cancelar el del guion si no tienes). También puedes arrastrar el `.mp3` y el `.txt` juntos sobre el acceso directo. Después te pregunta qué proveedor usar y, al terminar, abre la carpeta de salida, que se crea junto al audio.
+
+Para crear el acceso directo en el escritorio:
 
 ```powershell
-ollama pull qwen2.5:7b
+$ws = New-Object -ComObject WScript.Shell
+$lnk = $ws.CreateShortcut("$([Environment]::GetFolderPath('Desktop'))\auto-broll.lnk")
+$lnk.TargetPath = "powershell.exe"
+$lnk.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$PWD\run_auto_broll.ps1`""
+$lnk.WorkingDirectory = "$PWD"
+$lnk.Save()
 ```
 
 ## Uso
@@ -46,6 +69,12 @@ python main.py --audio "C:\LaFe\salida\locucion.mp3" --script "C:\LaFe\guiones\v
 # Uso intensivo, sin límite diario (Ollama local) y un modelo Whisper más preciso:
 python main.py --audio .\locucion.wav --script .\guion.txt --provider local --whisper-model small
 
+# Con Gemini (gratis, respaldo de Groq):
+python main.py --audio .\locucion.mp3 --script .\guion.txt --provider gemini
+
+# Con Claude Code (usa tu plan Pro/Max):
+python main.py --audio .\locucion.mp3 --script .\guion.txt --provider claude
+
 # Carpeta de salida propia y reutilización de transcript/scenes ya generados:
 python main.py --audio .\locucion.mp3 --output .\broll_video01 --reuse
 ```
@@ -55,7 +84,7 @@ python main.py --audio .\locucion.mp3 --output .\broll_video01 --reuse
 | `--audio` | Audio de locución `.mp3` o `.wav` (**requerido**) |
 | `--script` | Guion original `.txt` (opcional) |
 | `--output` | Carpeta de salida (por defecto `./output_<nombre_audio>`) |
-| `--provider` | `cloud` (Groq, por defecto) o `local` (Ollama) |
+| `--provider` | `cloud` (Groq, por defecto), `gemini`, `local` (Ollama) o `claude` (Claude Code) |
 | `--whisper-model` | `tiny`, `base` (por defecto), `small`, `medium`, `large-v3` |
 | `--reuse` | Reutiliza `transcript.json` / `scenes.json` si ya existen |
 | `-v` | Logs detallados |
