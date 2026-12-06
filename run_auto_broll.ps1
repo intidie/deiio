@@ -47,10 +47,19 @@ if (-not $audio) {
     Clear-Host
 }
 
-# 2) Proveedor del LLM
+# 2) Tono del guion
 Write-Host ""
 Write-Host "Audio: $audio"
 Write-Host "Guion: $(if ($script) { $script } else { '(sin guion)' })"
+Write-Host ""
+Write-Host "Tono del guion:"
+Write-Host "  [1] Humor: tu biblioteca y tus creadores favoritos (Enter)"
+Write-Host "  [2] Serio: finanzas, GIFs genericos + imagenes, cortes secos y huecos sin nada"
+Write-Host "  [3] Ultra serio: totalmente serio, nada de humor y movimiento sobrio"
+$toneChoice = Read-Host "Elige 1, 2 o 3"
+$tone = switch ($toneChoice) { "2" { "serio" } "3" { "ultra_serio" } default { "humor" } }
+
+# 3) Proveedor del LLM
 Write-Host ""
 Write-Host "Proveedor de IA:"
 Write-Host "  [1] Groq / nube, gratis (Enter)"
@@ -60,7 +69,7 @@ Write-Host "  [4] Claude Code (usa tu plan Pro/Max)"
 $choice = Read-Host "Elige 1, 2, 3 o 4"
 $provider = switch ($choice) { "2" { "gemini" } "3" { "local" } "4" { "claude" } default { "cloud" } }
 
-# 3) Comprobar la API key del proveedor en la nube
+# 4) Comprobar la API key del proveedor en la nube
 $keyVar = switch ($provider) { "cloud" { "GROQ_API_KEY" } "gemini" { "GEMINI_API_KEY" } default { $null } }
 $keyUrl = switch ($provider) { "cloud" { "https://console.groq.com/keys" } "gemini" { "https://aistudio.google.com/apikey" } default { $null } }
 if ($keyVar) {
@@ -82,10 +91,10 @@ if ($keyVar) {
     }
 }
 
-# 4) Ejecutar
+# 5) Ejecutar
 $audioItem = Get-Item -LiteralPath $audio
 $output = Join-Path $audioItem.DirectoryName ("output_" + $audioItem.BaseName)
-$cliArgs = @("main.py", "--audio", $audioItem.FullName, "--provider", $provider, "--output", $output)
+$cliArgs = @("main.py", "--audio", $audioItem.FullName, "--provider", $provider, "--tone", $tone, "--output", $output)
 if ($script) { $cliArgs += @("--script", $script) }
 if (Test-Path (Join-Path $output "scenes.json")) {
     $reuse = Read-Host "Ya existe un analisis previo en esa carpeta. Reutilizarlo? [s/N]"

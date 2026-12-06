@@ -39,6 +39,21 @@ Pone un **GIF de reacción por cada frase** del guion, al estilo de los comentar
 5. **Zoom y transiciones:** todo el tiempo, cada GIF hace zoom (alternando acercar y alejar), se desplaza lentamente en una dirección distinta y se balancea un poco. Además, entra con una transición de unos 9–14 fotogramas, distinta cada vez: `punch`, `pop`, `slide_left`, `slide_right`, `slide_up`, `spin`, `fade` y `shake`. Para usar solo algunas: `GIF_TRANSITIONS=punch,pop,fade`. Para cortes secos: `GIF_TRANSITIONS=none`.
 6. **Imágenes fijas:** si un recurso no se mueve y su frase dura más de `GIF_STATIC_MAX_SEC` (2 s), el resto de la frase pasa a otro GIF.
 
+### Tono del guion (`--tone`)
+
+| Tono | Para qué | GIFs | Movimiento |
+|---|---|---|---|
+| `humor` (por defecto) | Reels de humor | Tu biblioteca local y tus creadores favoritos de Giphy | Dinámico: zoom, balanceo y 8 entradas distintas |
+| `serio` | Finanzas y temas serios | Sin tus creadores ni tu biblioteca. Para cada frase, la IA elige: **GIF** genérico de Giphy (conceptos: subida, caída, ahorro; como mucho uno de cada cuatro con humor), **imagen de DuckDuckGo** (cosas concretas: personas, empresas, logos, sucesos como «Black Monday 1987») o **hueco** sin nada, para que se vea al presentador (presentación, opiniones, conclusiones, preguntas; uno de cada cuatro, aproximadamente) | Sin transiciones (corte seco), con zoom continuo |
+| `ultra_serio` | Totalmente serio, cero humor | Vídeo stock de Pexels/Pixabay si tienes clave; si no, Giphy genérico filtrado: solo pasan GIFs cuyo título habla de finanzas, mercados o datos, y se descartan memes, dibujos, series cómicas y reacciones | Sobrio: zoom lento, sin balanceo, solo fundidos y deslizamientos |
+
+- En el lanzador de doble clic se elige con **[1] Humor, [2] Serio o [3] Ultra serio**.
+- Para ultra serio conviene poner `PEXELS_API_KEY` (gratis): el vídeo stock es más profesional que los GIFs. Sin clave funciona igual, solo con Giphy.
+- Orden de fuentes propio: `SERIO_SOURCES` (GIFs), `SERIO_IMAGE_SOURCES` (imágenes) y `ULTRA_SERIO_SOURCES` en `.env`.
+- Huecos del tono serio: si la IA deja menos del 15 % de frases vacías, se añaden huecos repartidos (nunca dos seguidos ni al principio). Cámbialo con `SERIO_GAP_RATIO` (p. ej. `0.25`; `0` = solo los que elija la IA).
+- Si Giphy agota su cuota gratuita (100 búsquedas por hora), se desactiva en esa ejecución y los GIFs se sustituyen por imágenes de DuckDuckGo.
+- El filtro de ultra serio se basa en el título y el autor de cada GIF de Giphy: es muy estricto, pero si algo se cuela, cámbialo a mano en Premiere.
+
 ### Biblioteca local
 - **Configuración:** define la carpeta en `.env` con `GIF_LIBRARY_DIR=C:/ruta/a/tu/carpeta` (o usa `--library`). Acepta `.gif`, `.mp4`, `.webm`, `.mov`, `.png`, `.jpg` y `.webp`.
 - **Etiquetado automático:** los archivos nuevos se describen con **Gemini** a partir de un fotograma (personaje, emoción y etiquetas en inglés) y se guardan en `library.json`, dentro de esa misma carpeta. **El nombre del archivo da igual**: basta con soltar GIFs en la carpeta. Sin `GEMINI_API_KEY`, se usa el nombre del archivo como etiqueta.
@@ -101,7 +116,7 @@ Para cada escena se prueban las fuentes de su tipo **en orden**, hasta que una d
 
 ## Lanzador con doble clic (Windows)
 
-`run_auto_broll.ps1` abre un selector para el audio y otro para el guion (puedes cancelar el del guion si no tienes). También puedes arrastrar el `.mp3` y el `.txt` juntos sobre el acceso directo. Después te pregunta qué proveedor usar y, al terminar, abre la carpeta de salida, que se crea junto al audio.
+`run_auto_broll.ps1` abre un selector para el audio y otro para el guion (puedes cancelar el del guion si no tienes). También puedes arrastrar el `.mp3` y el `.txt` juntos sobre el acceso directo. Después te pregunta el tono del guion (humor, serio o ultra serio) y qué proveedor usar y, al terminar, abre la carpeta de salida, que se crea junto al audio.
 
 Para crear el acceso directo en el escritorio:
 
@@ -132,6 +147,10 @@ python main.py --audio .\locucion.mp3 --script .\guion.txt --provider gemini
 # Con Claude Code (usa tu plan Pro/Max):
 python main.py --audio .\locucion.mp3 --script .\guion.txt --provider claude
 
+# Guion de finanzas: serio (algún toque de humor) o ultra serio (nada de humor):
+python main.py --audio .\locucion.mp3 --script .\guion.txt --tone serio
+python main.py --audio .\locucion.mp3 --script .\guion.txt --tone ultra_serio
+
 # Carpeta de salida propia y reutilización de transcript/scenes ya generados:
 python main.py --audio .\locucion.mp3 --output .\broll_video01 --reuse
 ```
@@ -141,6 +160,7 @@ python main.py --audio .\locucion.mp3 --output .\broll_video01 --reuse
 | `--audio` | Audio de locución `.mp3` o `.wav` (**requerido**) |
 | `--script` | Guion original `.txt` (opcional) |
 | `--output` | Carpeta de salida (por defecto `./output_<nombre_audio>`) |
+| `--tone` | `humor` (por defecto), `serio` o `ultra_serio` (ver «Tono del guion») |
 | `--provider` | `cloud` (Groq, por defecto), `gemini`, `local` (Ollama) o `claude` (Claude Code) |
 | `--whisper-model` | `tiny`, `base` (por defecto), `small`, `medium`, `large-v3` |
 | `--reuse` | Reutiliza `transcript.json` / `scenes.json` si ya existen |

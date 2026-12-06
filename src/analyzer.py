@@ -758,6 +758,83 @@ Para CADA fragmento devuelve un GIF:
 
 Responde SOLO con JSON: {"scenes": [{"id": 1, "library_file": "#12", "search_query": "facepalm"}, {"id": 2, "library_file": "", "search_query": "slow clap"}]}"""
 
+SERIOUS_SYSTEM_PROMPT = """Eres un editor de reels en español sobre finanzas, economía, inversión y negocios. El tono es serio e informativo, aunque con algún toque de humor puntual. Pones GIFs encima de la narración: cada GIF acompaña UNA frase o idea y cambia cuando cambia lo que se dice.
+
+Recibirás:
+- FRAGMENTOS: la narración partida en frases o ideas, con "id" y "text".
+- A veces, el GUION ORIGINAL completo, para entender el tema y el contexto.
+
+Para CADA fragmento devuelve una búsqueda de GIF en "search_query":
+- EN INGLÉS, de 1 a 3 palabras COMUNES, tal como alguien la escribiría en GIPHY. GIPHY busca casi literal: nada de fechas, cifras, nombres técnicos ni jerga (mal: "1987 stock market", "black scholes formula", "stochastic volatility"; bien: "stock market", "stock crash", "math formula", "counting money", "piggy bank", "inflation", "credit card", "wall street", "calculator", "bitcoin", "bank", "real estate").
+- Ilustra el concepto o la consecuencia de la frase (subida, caída, ahorro, deuda, riesgo, crecimiento, decisión), no una palabra suelta: lee cada frase en el contexto del guion completo.
+- Varía: no repitas la misma búsqueda en fragmentos seguidos y alterna enfoques (dato, objeto, persona, lugar) a lo largo del video.
+- La mayoría de los GIFs ilustran el tema: gráficos, dinero, mercados, oficinas, ciudades, gente trabajando, objetos y conceptos económicos.
+- Puedes poner un GIF de reacción con humor (ej.: "shocked face", "slow clap", "this is fine", "mind blown") cuando la frase tenga ironía, una cifra sorprendente, una queja o un giro; como mucho uno de cada cuatro fragmentos.
+
+Además de GIFs puedes usar IMÁGENES (fotos de un buscador web). En "visual" pon "gif" o "image":
+- "image" cuando la frase menciona algo CONCRETO y real que un GIF genérico no puede mostrar: una persona real, una empresa o su logo, un producto, un lugar, un suceso histórico, un documento, un gráfico de un dato concreto. Ahí "search_query" SÍ debe ser específica, con nombres y fechas, como se buscaría en Google Imágenes (ej.: "Black Monday 1987 stock market crash", "Warren Buffett", "Lehman Brothers headquarters", "Federal Reserve building", "S&P 500 chart 2008").
+- "gif" para conceptos, acciones y emociones, con las reglas de GIPHY de arriba.
+- Mezcla los dos a lo largo del video: aproximadamente un tercio de imágenes, más si el guion menciona muchas personas, empresas o sucesos reales.
+
+Deja también HUECOS, fragmentos sin nada encima para que se vea al presentador: pon "visual": "none" (y "search_query": ""). Úsalo en frases que no necesitan apoyo visual: la presentación inicial, opiniones o conclusiones personales, llamadas a la acción, preguntas al espectador o frases de transición. Aproximadamente uno de cada cuatro fragmentos, nunca dos huecos seguidos.
+
+Responde SOLO con JSON: {"scenes": [{"id": 1, "visual": "image", "search_query": "Black Monday 1987 stock market crash"}, {"id": 2, "visual": "gif", "search_query": "shocked face"}, {"id": 3, "visual": "none", "search_query": ""}]}"""
+
+ULTRA_SERIOUS_SYSTEM_PROMPT = """Eres un editor de reels en español sobre finanzas, economía, inversión y negocios con un tono TOTALMENTE serio, sobrio y profesional, como un informativo económico. Pones GIFs encima de la narración: cada GIF acompaña UNA frase o idea y cambia cuando cambia lo que se dice.
+
+Recibirás:
+- FRAGMENTOS: la narración partida en frases o ideas, con "id" y "text".
+- A veces, el GUION ORIGINAL completo, para entender el tema y el contexto.
+
+Para CADA fragmento devuelve una búsqueda de GIF en "search_query":
+- EN INGLÉS, de 1 a 3 palabras COMUNES, tal como alguien la escribiría en GIPHY. GIPHY busca casi literal: nada de fechas, cifras, nombres técnicos ni jerga (mal: "1987 stock market", "black scholes formula", "stochastic volatility"; bien: "stock market", "stock crash", "math formula", "counting money", "piggy bank", "inflation", "credit card", "wall street", "calculator", "bitcoin", "bank", "real estate").
+- Ilustra el concepto o la consecuencia de la frase (subida, caída, ahorro, deuda, riesgo, crecimiento, decisión), no una palabra suelta: lee cada frase en el contexto del guion completo.
+- Varía: no repitas la misma búsqueda en fragmentos seguidos y alterna enfoques (dato, objeto, persona, lugar) a lo largo del video.
+- CERO humor: nada de memes, reacciones, caras graciosas, dibujos animados, famosos, animales ni nada que pueda resultar gracioso o irónico.
+- Solo imágenes sobrias: gráficos y datos, dinero, mercados, bolsa, bancos, edificios, oficinas, ciudades, documentos, tecnología, gente trabajando con seriedad.
+- Si la frase expresa una emoción, muéstrala de forma sobria y realista (ej.: "worried businessman", "analyst reviewing data"), nunca exagerada.
+
+Responde SOLO con JSON: {"scenes": [{"id": 1, "search_query": "stock market chart"}, {"id": 2, "search_query": "bank building"}]}"""
+
+SERIOUS_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "scenes": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"id": {"type": "integer"}, "search_query": {"type": "string"}},
+                "required": ["id", "search_query"],
+            },
+        }
+    },
+    "required": ["scenes"],
+}
+
+#: humor = biblioteca y creadores; serio = finanzas con algún toque de humor; ultra_serio = cero humor.
+TONES: tuple[str, ...] = ("humor", "serio", "ultra_serio")
+TONE_PROMPTS: dict[str, str] = {"serio": SERIOUS_SYSTEM_PROMPT, "ultra_serio": ULTRA_SERIOUS_SYSTEM_PROMPT}
+
+#: Tono serio: el LLM elige por fragmento entre GIF (Giphy) e imagen (DuckDuckGo).
+SERIOUS_MIXED_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "scenes": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer"},
+                    "visual": {"type": "string", "enum": ["gif", "image", "none"]},
+                    "search_query": {"type": "string"},
+                },
+                "required": ["id", "visual", "search_query"],
+            },
+        }
+    },
+    "required": ["scenes"],
+}
+
 REACTIONS_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -931,11 +1008,41 @@ def _shortlist(catalog: list[tuple[str, str, bool]], batch_text: str, budget: in
     return sorted(chosen)
 
 
+#: Tono serio: proporción mínima de fragmentos sin nada encima (huecos).
+SERIOUS_MIN_GAP_RATIO = 0.15
+
+
+def _serious_gaps(picks: dict[int, dict[str, Any]], total: int) -> set[int]:
+    """Fragmentos que quedan vacíos: los que el LLM marcó "none" y, si fueron muy pocos,
+    otros repartidos a lo largo del video (nunca dos seguidos ni el primero)."""
+    gaps = {
+        i for i, item in picks.items()
+        if 1 <= i <= total and str(item.get("visual") or "").strip().lower() == "none"
+    }
+    # Nunca dos huecos seguidos.
+    for i in sorted(gaps):
+        if i - 1 in gaps:
+            gaps.discard(i)
+    wanted = int(total * _env_float("SERIO_GAP_RATIO", SERIOUS_MIN_GAP_RATIO))
+    if len(gaps) < wanted:
+        step = total / (wanted + 1)
+        for k in range(1, wanted + 1):
+            if len(gaps) >= wanted:
+                break
+            for i in (round(k * step) + d for d in (0, 1, -1, 2, -2)):
+                if 2 <= i <= total and not {i - 1, i, i + 1} & gaps:
+                    gaps.add(i)
+                    break
+    return gaps
+
+
 class ReactionAnalyzer:
     """Asigna un GIF de reacción (biblioteca local o búsqueda en Giphy) a cada frase de la narración."""
 
-    def __init__(self, provider: LLMProvider) -> None:
+    def __init__(self, provider: LLMProvider, tone: str = "humor") -> None:
         self.provider = provider
+        #: "humor" = GIFs de reacción de la biblioteca; "serio"/"ultra_serio" = búsquedas genéricas de Giphy.
+        self.tone = tone if tone in TONES else "humor"
 
     def analyze(
         self,
@@ -947,6 +1054,13 @@ class ReactionAnalyzer:
         style_notes: str = "",
     ) -> list[Scene]:
         timings = groups_to_timings(segment_words(words))
+        serious = self.tone != "humor"
+        if serious:
+            # La biblioteca y el estilo del usuario son de humor: en los tonos serios no se usan.
+            library_catalog, library_files, style_notes = None, None, ""
+        system_prompt = TONE_PROMPTS.get(self.tone, REACTIONS_SYSTEM_PROMPT)
+        schema = {"serio": SERIOUS_MIXED_JSON_SCHEMA, "ultra_serio": SERIOUS_JSON_SCHEMA}.get(
+            self.tone, REACTIONS_JSON_SCHEMA)
         # Catálogo con números cortos (#1, #2...) en vez de nombres de archivo: ahorra tokens.
         catalog: list[tuple[str, str, bool]] = []
         for line in library_catalog or []:
@@ -955,8 +1069,8 @@ class ReactionAnalyzer:
         real_names = {f.lower(): f for f in (library_files or set())}
         by_number = {f"#{i + 1}": file for i, (file, _, _) in enumerate(catalog)}
         logger.info(
-            "Modo reacciones: %d fragmentos (%s); biblioteca con %d GIFs",
-            len(timings), os.environ.get("GIF_SEGMENTATION", "phrase"), len(catalog),
+            "Modo reacciones, tono %s: %d fragmentos (%s); biblioteca con %d GIFs",
+            self.tone, len(timings), os.environ.get("GIF_SEGMENTATION", "phrase"), len(catalog),
         )
 
         budget = _env_int("LLM_INPUT_TOKENS", INPUT_TOKEN_BUDGET.get(self.provider.name, DEFAULT_TOKEN_BUDGET))
@@ -985,16 +1099,15 @@ class ReactionAnalyzer:
             if style_notes.strip():
                 parts.append("ESTILO DEL USUARIO:\n" + style_notes.strip())
             fragments = "FRAGMENTOS:\n" + json.dumps(batch, ensure_ascii=False, indent=1)
-            fixed = _estimate_tokens(REACTIONS_SYSTEM_PROMPT + "\n".join(parts) + fragments) + 60 * len(batch)
-            indexes = _shortlist(catalog, " ".join(b["text"] for b in batch), budget - fixed)
-            lines = [f"#{i + 1} :: {catalog[i][1]}" for i in indexes]
-            parts.append("BIBLIOTECA:\n" + ("\n".join(lines) if lines else "(vacía: usa siempre search_query)"))
+            if not serious:
+                fixed = _estimate_tokens(system_prompt + "\n".join(parts) + fragments) + 60 * len(batch)
+                indexes = _shortlist(catalog, " ".join(b["text"] for b in batch), budget - fixed)
+                lines = [f"#{i + 1} :: {catalog[i][1]}" for i in indexes]
+                parts.append("BIBLIOTECA:\n" + ("\n".join(lines) if lines else "(vacía: usa siempre search_query)"))
             parts.append(fragments)
             parts.append('Devuelve {"scenes": [...]} con un elemento por fragmento.')
             try:
-                data = self.provider.complete_json(
-                    REACTIONS_SYSTEM_PROMPT, "\n\n".join(parts), schema=REACTIONS_JSON_SCHEMA
-                )
+                data = self.provider.complete_json(system_prompt, "\n\n".join(parts), schema=schema)
             except LLMResponseError as exc:
                 logger.warning("%s", exc)
                 data = {}
@@ -1006,7 +1119,10 @@ class ReactionAnalyzer:
 
         scenes: list[Scene] = []
         used_library = 0
+        gaps = _serious_gaps(picks, len(timings)) if self.tone == "serio" else set()
         for i, (start_sec, end_sec, text) in enumerate(timings, start=1):
+            if i in gaps:
+                continue  # hueco: sin GIF, se ve el presentador
             item = picks.get(i, {})
             raw = str(item.get("library_file") or "").strip()
             number = "#" + raw.lstrip("#").split()[0] if raw and raw.lstrip("#")[:1].isdigit() else ""
@@ -1014,19 +1130,30 @@ class ReactionAnalyzer:
             if raw and not hint:
                 logger.debug("El LLM eligió un GIF que no existe: %r", raw)
             used_library += bool(hint)
-            query = str(item.get("search_query") or "").strip() or "reaction"
+            query = str(item.get("search_query") or "").strip() or ("business finance" if serious else "reaction")
+            # Tono serio: "image" = foto de DuckDuckGo; el resto, GIF.
+            image = self.tone == "serio" and str(item.get("visual") or "").strip().lower() == "image"
             scenes.append(Scene(
                 id=i, text_segment=text, start_sec=start_sec, end_sec=end_sec,
-                visual_type="meme", search_query=query, animation="static", asset_hint=hint,
+                visual_type="image" if image else "meme", search_query=query, animation="static",
+                asset_hint=hint,
             ))
         missing = len(timings) - len(picks)
         if missing:
             logger.warning("El LLM no asignó GIF a %d fragmento(s); usarán una búsqueda genérica", missing)
-        logger.info("Reacciones: %d de la biblioteca, %d a buscar en Giphy", used_library, len(scenes) - used_library)
+        images = sum(s.visual_type == "image" for s in scenes)
+        if self.tone == "serio":
+            logger.info(
+                "Tono serio: %d GIFs, %d imágenes de DuckDuckGo y %d huecos sin nada",
+                len(scenes) - images, images, len(gaps),
+            )
+        else:
+            logger.info("GIFs: %d de la biblioteca, %d a buscar en Giphy", used_library, len(scenes) - used_library)
 
         output_dir.mkdir(parents=True, exist_ok=True)
         payload = {
             "mode": "reactions",
+            "tone": self.tone,
             "provider": self.provider.name,
             "model": self.provider.model,
             "used_script": bool(script_text and script_text.strip()),

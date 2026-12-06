@@ -231,17 +231,21 @@ TRANSITIONS = ("punch", "pop", "slide_left", "slide_right", "slide_up", "spin", 
 REACTION_ZOOM = 0.18  # +18 % de zoom a lo largo de cada GIF
 DRIFT = 0.05  # desplazamiento continuo (unidades de centro de Basic Motion)
 TILT_DEG = 1.5  # balanceo suave de un lado a otro
+#: Movimiento sobrio (tono ultra serio): entradas suaves, zoom lento y sin balanceo.
+CALM_TRANSITIONS = ("fade", "slide_left", "slide_right", "slide_up")
+CALM_ZOOM, CALM_DRIFT = 0.07, 0.02
 #: Duración (fotogramas) de cada entrada.
 ENTRY_FRAMES = {"punch": 9, "pop": 12, "spin": 14, "slide_left": 11, "slide_right": 11,
                 "slide_up": 11, "shake": 14, "fade": 10}
 
 
-def transition_cycle(count: int) -> list[str]:
+def transition_cycle(count: int, calm: bool = False, cuts: bool = False) -> list[str]:
     """Una transición por GIF, variando y sin repetir la anterior (orden fijo por ejecución)."""
     raw = os.environ.get("GIF_TRANSITIONS", "").strip().lower()
-    if raw in ("none", "0", "no"):
+    if cuts or raw in ("none", "0", "no"):
         return ["none"] * count
-    chosen = [t.strip() for t in raw.split(",") if t.strip() in TRANSITIONS] or list(TRANSITIONS)
+    allowed = CALM_TRANSITIONS if calm else TRANSITIONS
+    chosen = [t.strip() for t in raw.split(",") if t.strip() in allowed] or list(allowed)
     rng = random.Random(len(chosen) * 7919 + count)
     out: list[str] = []
     while len(out) < count:
@@ -283,7 +287,7 @@ def _effect(parent: ET.Element, name: str, effect_id: str) -> ET.Element:
 
 def _reaction_motion(
     parent: ET.Element, base: float, length: int, transition: str,
-    number: int, offset: int, total: int,
+    number: int, offset: int, total: int, calm: bool = False,
 ) -> None:
     """Basic Motion dinámico para el GIF ``number``.
 
@@ -295,15 +299,16 @@ def _reaction_motion(
     rng = random.Random(number * 104729 + 17)
     zoom_in = number % 2 == 0
     angle = rng.uniform(0, 6.283)
-    dx, dy = DRIFT * math.cos(angle), DRIFT * math.sin(angle)
-    tilt = rng.choice((-1, 1)) * TILT_DEG
+    drift, zoom = (CALM_DRIFT, CALM_ZOOM) if calm else (DRIFT, REACTION_ZOOM)
+    dx, dy = drift * math.cos(angle), drift * math.sin(angle)
+    tilt = rng.choice((-1, 1)) * TILT_DEG * (not calm)
 
     def progress(frame: int) -> float:
         return min(max((offset + frame) / max(total, 1), 0.0), 1.0)
 
     def scale(frame: int) -> float:
         k = progress(frame)
-        return base * (1 + REACTION_ZOOM * (k if zoom_in else 1 - k))
+        return base * (1 + zoom * (k if zoom_in else 1 - k))
 
     def center(frame: int) -> tuple[float, float]:
         k = progress(frame) - 0.5  # de -0.5 a +0.5: el GIF cruza el centro a mitad
@@ -439,7 +444,7 @@ def _clipitem(
     file_ids: dict[str, str],
     animate: bool = True,
     layout: str = "cover",
-    fx: tuple[str, int, int, int] | None = None,
+    fx: tuple[str, int, int, int, bool] | None = None,
 ) -> None:
     """``fx`` = (transición, número de GIF, desplazamiento del tramo, duración total) en modo reacciones."""
     length = end - start
@@ -492,8 +497,8 @@ def _clipitem(
             # sobrante se recorta a partes iguales (sin deformar).
             base = SQUARE_SIZE / min(asset.width or SQUARE_SIZE, asset.height or SQUARE_SIZE) * 100.0
         if fx is not None:
-            transition, number, offset, total = fx
-            _reaction_motion(clip, base, length, transition, number, offset, total)
+            transition, number, offset, total, calm = fx
+            _reaction_motion(clip, base, length, transition, number, offset, total, calm)
         else:
             _motion_filter(clip, animation, base, length)
         if layout == "square":
@@ -537,6 +542,8 @@ def _build_tree(
     audio_path: Path | None,
     total_frames: int,
     layout: str = "cover",
+    calm: bool = False,
+    cuts: bool = False,
 ) -> ET.Element:
     root = ET.Element("xmeml", {"version": "4"})
     seq = ET.SubElement(root, "sequence", {"id": "sequence-1"})
@@ -560,7 +567,7 @@ def _build_tree(
     v2 = _sub(video, "track")
     file_ids: dict[str, str] = {}
     index = 0
-    transitions = transition_cycle(len(placements)) if layout in ("original", "square") else []
+    transitions = transition_cycle(len(placements), calm, cuts) if layout in ("original", "square") else []
     for number, (asset, start, end) in enumerate(placements):
         pieces = _split_for_loop(asset, start, end)
         # En bucle, la animación reiniciaría a cada vuelta: el GIF ya se mueve solo.
@@ -570,7 +577,7 @@ def _build_tree(
             fx = None
             if transitions:
                 # El zoom sigue a lo largo de todo el GIF aunque se repita en bucle; la entrada, solo al principio.
-                fx = (transitions[number], number, piece_start - start, end - start)
+                fx = (transitions[number], number, piece_start - start, end - start, calm)
             _clipitem(v2, index, asset, piece_start, piece_end, file_ids, animate=animate, layout=layout, fx=fx)
     _sub(v2, "enabled", "TRUE")
     _sub(v2, "locked", "FALSE")
@@ -596,6 +603,8 @@ def export_timeline(
     audio_path: Path | None = None,
     total_duration_sec: float | None = None,
     layout: str = "cover",
+    calm: bool = False,
+    cuts: bool = False,
 ) -> Path:
     """Escribe un XMEML v4 (FCP7 XML) importable en Premiere Pro.
 
@@ -603,6 +612,8 @@ def export_timeline(
     - Si ``audio_path`` se indica, se añade A1 con la voz en off de 0 al final.
     - Duración total = max(total_duration_sec, fin del último clip).
     - Los assets cuyo archivo no existe se omiten con un warning.
+    - ``calm``: movimiento sobrio (entradas suaves, menos zoom, sin balanceo).
+    - ``cuts``: sin transiciones de entrada (corte seco); el zoom continuo se mantiene.
 
     Devuelve la ruta del archivo escrito.
     """
@@ -618,7 +629,7 @@ def export_timeline(
 
     if layout not in LAYOUTS:
         raise ValueError(f"layout desconocido: {layout!r} (usa {', '.join(LAYOUTS)})")
-    root = _build_tree(placements, sequence_name, audio_path, total_frames, layout=layout)
+    root = _build_tree(placements, sequence_name, audio_path, total_frames, layout=layout, calm=calm, cuts=cuts)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(_serialize(root), encoding="utf-8")
     logger.info(

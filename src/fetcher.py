@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import math
+import re
 import shutil
 from dataclasses import replace
 from pathlib import Path
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
 from .sources import (
     SOURCE_CLASSES,
     Candidate,
+    GiphySource,
     MediaSource,
     resolve_chain,
     simplify_query,
@@ -40,6 +42,18 @@ from .sources import (
 )
 
 logger = logging.getLogger(__name__)
+
+_SECRET_PARAM = re.compile(r"((?:api_)?key|token)=[^&\s]+", re.IGNORECASE)
+
+
+def _safe(exc: Exception) -> str:
+    """Mensaje del error sin claves de API (las URLs de Giphy, Pixabay... las llevan)."""
+    return _SECRET_PARAM.sub(r"\1=***", str(exc))
+
+#: Búsquedas de respaldo en los tonos serios si la del LLM no da resultados.
+SERIOUS_FALLBACK_QUERIES: tuple[str, ...] = (
+    "stock market", "money", "finance", "economy", "business", "investing", "bank", "wall street",
+)
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -150,8 +164,13 @@ class AssetFetcher:
         timeout: float = 20.0,
         max_candidates: int = 12,
         library: "GifLibrary | None" = None,
+        tone: str = "humor",
     ) -> None:
         self._load_dotenv()
+        #: "humor" = biblioteca y creadores favoritos; "serio" = GIFs genéricos y vídeo stock.
+        self.tone = tone
+        if tone != "humor":
+            library = None
         self.library = library
         self._search_cache: dict[tuple[str, str, str], list[Candidate]] = {}
         self._used_urls: set[str] = set()
@@ -163,7 +182,7 @@ class AssetFetcher:
         from .sources import giphy_only_favorites, giphy_priority_users
 
         self.library_last_resort = bool(library is not None and giphy_priority_users() and giphy_only_favorites())
-        self._favorite_users = set(giphy_priority_users())
+        self._favorite_users = set(giphy_priority_users()) if tone == "humor" else set()
         self.assets_dir = Path(assets_dir)
         self.assets_dir.mkdir(parents=True, exist_ok=True)
         self.min_width = min_width
@@ -199,12 +218,19 @@ class AssetFetcher:
             # Las imágenes generales usan el mínimo del fetcher; las de memes/GIF el suyo.
             if source.min_width >= 600:
                 source.min_width, source.min_height = self.min_width, self.min_height
+            if self.tone != "humor" and isinstance(source, GiphySource):
+                from .sources import giphy_priority_users
+
+                source.generic_only = True
+                source.exclude_users = frozenset(giphy_priority_users())
+                source.no_humor = self.tone == "ultra_serio"
             self._sources[name] = source
         return self._sources[name]
 
     def _log_available_sources(self) -> None:
-        for visual_type in ("meme", "image", "stock_video"):
-            chain = resolve_chain(visual_type)
+        types = {"humor": ("meme", "image", "stock_video"), "serio": ("meme", "image")}.get(self.tone, ("meme",))
+        for visual_type in types:
+            chain = resolve_chain(visual_type, self.tone)
             active = [n for n in chain if self._source(n).available]
             skipped = [n for n in chain if not self._source(n).available]
             message = f"Fuentes {visual_type}: {' -> '.join(active) or '(ninguna)'}"
@@ -276,7 +302,7 @@ class AssetFetcher:
             if asset is not None:
                 return asset
 
-        for name in resolve_chain(scene.visual_type):
+        for name in resolve_chain(scene.visual_type, self.tone):
             source = self._source(name)
             if not source.available or name in self._failed_sources:
                 continue
@@ -289,11 +315,15 @@ class AssetFetcher:
                         # Clave inválida: no tiene sentido volver a intentarlo en esta ejecución.
                         logger.warning("%s rechazó la clave (HTTP %s); se desactiva", name, status)
                         self._failed_sources.add(name)
+                    elif status == 429:
+                        # Cuota agotada (Giphy gratis: 100 búsquedas/hora): se usan las demás fuentes.
+                        logger.warning("%s: límite de peticiones agotado (HTTP 429); se desactiva en esta ejecución", name)
+                        self._failed_sources.add(name)
                     else:
-                        logger.warning("%s falló para %r: %s", name, attempt_query, exc)
+                        logger.warning("%s falló para %r: %s", name, attempt_query, _safe(exc))
                     break
                 except (requests.RequestException, ValueError) as exc:
-                    logger.warning("%s falló para %r: %s", name, attempt_query, exc)
+                    logger.warning("%s falló para %r: %s", name, attempt_query, _safe(exc))
                     break
                 asset = self._download_first(scene, index, candidates, attempt_query, source)
                 if asset is not None:
@@ -355,10 +385,20 @@ class AssetFetcher:
         return [c for c in self._search_cache[key] if c.url not in self._used_urls]
 
     # ------------------------------------------------------------ descarga
-    @staticmethod
-    def _query_variants(query: str) -> list[str]:
+    def _query_variants(self, query: str) -> list[str]:
         simple = simplify_query(query)
-        return [query] if simple == query else [query, simple]
+        variants = [query] if simple == query else [query, simple]
+        if self.tone != "humor":
+            # Giphy busca casi literal: "1987 stock market" da 0 y "stock market" da muchos.
+            words = [w for w in simple.split() if not w.isdigit()]
+            variants += [" ".join(words[-2:]), " ".join(words[:2])]
+            variants += sorted((w for w in words if len(w) > 3), key=len, reverse=True)
+            # Último recurso: un tema financiero genérico distinto cada vez.
+            self._fallback_turn = getattr(self, "_fallback_turn", 0) + 1
+            k = self._fallback_turn % len(SERIOUS_FALLBACK_QUERIES)
+            variants += list(SERIOUS_FALLBACK_QUERIES[k:] + SERIOUS_FALLBACK_QUERIES[:k])
+        seen: set[str] = set()
+        return [v for v in variants if v and not (v in seen or seen.add(v))]
 
     def _download_first(
         self,

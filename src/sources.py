@@ -76,6 +76,36 @@ DEFAULT_CHAINS: dict[str, tuple[str, ...]] = {
     "image": ("duckduckgo", "pixabay_images"),
     "stock_video": ("pexels", "pixabay", "duckduckgo"),
 }
+#: Tono serio (finanzas, temas serios): GIFs genéricos y vídeo stock, nada de memes.
+SERIOUS_CHAIN: tuple[str, ...] = ("giphy", "pexels", "pixabay", "klipy", "duckduckgo")
+SERIOUS_CHAIN_ENV = "SERIO_SOURCES"
+#: Tono serio, fragmentos con imagen (personas, empresas, sucesos concretos): DuckDuckGo primero.
+SERIOUS_IMAGE_CHAIN: tuple[str, ...] = ("duckduckgo", "pixabay_images", "giphy")
+SERIOUS_IMAGE_CHAIN_ENV = "SERIO_IMAGE_SOURCES"
+#: Ultra serio: vídeo stock primero (si hay clave) y después Giphy filtrado.
+ULTRA_SERIOUS_CHAIN: tuple[str, ...] = ("pexels", "pixabay", "giphy")
+ULTRA_SERIOUS_CHAIN_ENV = "ULTRA_SERIO_SOURCES"
+
+#: Tono ultra serio: un GIF cuyo título, slug o autor contenga esto huele a humor y se descarta.
+HUMOR_MARKERS = re.compile(
+    r"\b(funny|lol|lmao|meme|reaction|joke|prank|troll|silly|crazy|fail|laugh\w*|comedy|comedian|"
+    r"cartoon\w*|animat\w*|anime|simpsons|south ?park|family ?guy|spongebob|nickelodeon|hey ?arnold|"
+    r"futurama|rick ?and ?morty|adult ?swim|snl|saturday ?night|the ?office|tim ?and ?eric|"
+    r"dance|dancing|party|club|happy|excited|shocked|confused|omg|wtf|mood|vibes?|feeling|"
+    r"cat|cats|dog|dogs|kitten|puppy|baby|mind ?blown|facepalm|cringe|sticker|emoji|video ?games?|"
+    r"angry|sad|crying|rage\w*|memecoin|shitcoin|doge\w*|pepe|wojak|penguins?|pudgy|guess|yes ?or ?no|"
+    r"late ?night|tonight ?show|seth ?meyers|fallon|kimmel|conan|smoking|wink|lmfao|hilarious|cute|"
+    r"its ?over|peppo|office ?space|make ?it ?rain|[6-9]0s|retro|meh|bruh)\b",
+    re.IGNORECASE,
+)
+#: ... y en ultra serio el título debe contener alguna de estas (tema de finanzas o datos).
+SERIOUS_MARKERS = re.compile(
+    r"\b(stocks?|market|trading|trader|finance|financial|money|cash|dollars?|coins?|bank\w*|econom\w*|"
+    r"invest\w*|crypto|bitcoin|chart|graph|data|growth|business|office|city|wall ?street|tax\w*|"
+    r"inflation|debt|credit|savings?|budget|analytics|technology|news)\b",
+    re.IGNORECASE,
+)
+
 CHAIN_ENV_VARS: dict[str, str] = {
     "meme": "MEME_SOURCES",
     "image": "IMAGE_SOURCES",
@@ -258,15 +288,22 @@ def match_meme_templates(
     return [template for _, template in scored]
 
 
-def resolve_chain(visual_type: str) -> list[str]:
+def resolve_chain(visual_type: str, tone: str = "humor") -> list[str]:
     """Orden de fuentes para un visual_type (de .env o el de por defecto)."""
-    env_value = os.environ.get(CHAIN_ENV_VARS.get(visual_type, ""), "")
+    serious_image = tone == "serio" and visual_type == "image"
+    env_name = SERIOUS_IMAGE_CHAIN_ENV if serious_image else {
+        "serio": SERIOUS_CHAIN_ENV, "ultra_serio": ULTRA_SERIOUS_CHAIN_ENV,
+    }.get(tone, CHAIN_ENV_VARS.get(visual_type, ""))
+    env_value = os.environ.get(env_name, "")
     names = [n.strip().lower() for n in env_value.split(",") if n.strip()]
     if not names:
-        names = list(DEFAULT_CHAINS.get(visual_type, DEFAULT_CHAINS["image"]))
+        default = SERIOUS_IMAGE_CHAIN if serious_image else {
+            "serio": SERIOUS_CHAIN, "ultra_serio": ULTRA_SERIOUS_CHAIN,
+        }.get(tone, DEFAULT_CHAINS.get(visual_type, DEFAULT_CHAINS["image"]))
+        names = list(default)
     unknown = [n for n in names if n not in SOURCE_CLASSES]
     if unknown:
-        logger.warning("Fuentes desconocidas en %s ignoradas: %s", CHAIN_ENV_VARS.get(visual_type), unknown)
+        logger.warning("Fuentes desconocidas en %s ignoradas: %s", env_name, unknown)
     return [n for n in names if n in SOURCE_CLASSES]
 
 
@@ -444,9 +481,14 @@ class GiphySource(MediaSource):
     min_width = 200
     min_height = 200
     URL = "https://api.giphy.com/v1/gifs/search"
+    #: Tono serio: búsqueda genérica, sin los creadores favoritos (son de humor).
+    generic_only = False
+    exclude_users: frozenset[str] = frozenset()
+    #: Tono ultra serio: fuera los GIFs con señales de humor y primero los de finanzas.
+    no_humor = False
 
     def search(self, query: str, visual_type: str) -> list[Candidate]:
-        favorites = giphy_priority_users()
+        favorites = [] if self.generic_only else giphy_priority_users()
         if favorites and giphy_only_favorites():
             # Nada genérico: solo GIFs de los creadores favoritos ("@usuario consulta").
             items = []
@@ -466,7 +508,15 @@ class GiphySource(MediaSource):
                 "rating": os.environ.get("GIPHY_RATING", "pg-13"),
                 "lang": "en",
             })
-            items = list((data or {}).get("data") or [])
+            items = [it for it in (data or {}).get("data") or []
+                     if str(it.get("username", "")).lower() not in self.exclude_users]
+            if self.no_humor:
+                def text(it: dict[str, Any]) -> str:
+                    fields = ("title", "slug", "username", "alt_text")
+                    return " ".join(str(it.get(f) or "") for f in fields).replace("-", " ")
+
+                items = [it for it in items
+                         if SERIOUS_MARKERS.search(text(it)) and not HUMOR_MARKERS.search(text(it))]
             # Los GIFs de los usuarios favoritos (GIPHY_PRIORITY_USERS) van primero.
             items.sort(key=lambda it: str(it.get("username", "")).lower() not in favorites)
         candidates: list[Candidate] = []

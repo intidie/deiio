@@ -63,6 +63,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--tone",
+        choices=("humor", "serio", "ultra_serio"),
+        default="humor",
+        help=(
+            "Tono del guion (modo reactions). humor = biblioteca local y creadores favoritos; "
+            "serio = finanzas y temas serios: GIFs genéricos de Giphy, imágenes de DuckDuckGo, cortes secos y huecos; "
+            "ultra_serio = totalmente serio, sin nada de humor y con movimiento sobrio."
+        ),
+    )
+    parser.add_argument(
         "--library",
         type=Path,
         default=None,
@@ -113,11 +123,13 @@ def read_script(path: Path) -> str:
 
 
 def _scenes_mode(path: Path) -> str:
-    """Modo con el que se generó un scenes.json ("classic" si es antiguo)."""
+    """Modo (y tono, en reactions) con el que se generó un scenes.json ("classic" si es antiguo)."""
     try:
         import json
 
-        return str(json.loads(path.read_text(encoding="utf-8")).get("mode") or "classic")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        mode = str(data.get("mode") or "classic")
+        return f"{mode}:{data.get('tone') or 'humor'}" if mode == "reactions" else mode
     except (OSError, ValueError, AttributeError):
         return "classic"
 
@@ -151,11 +163,17 @@ def run(argv: list[str] | None = None) -> int:
     from src.transcriber import load_transcript, load_words, transcribe
 
     reactions = args.mode == "reactions"
+    tone = args.tone if reactions else "humor"
     layout = args.layout or ("original" if reactions else "cover")
     logger.info("Modo:    %s (encuadre %s)", args.mode, layout)
+    if reactions:
+        logger.info("Tono:    %s", tone.replace("_", " "))
 
-    # Biblioteca local (se sincroniza y etiqueta lo nuevo con Gemini).
-    library = GifLibrary.from_env(args.library.expanduser().resolve() if args.library else None)
+    # Biblioteca local (se sincroniza y etiqueta lo nuevo con Gemini). Es de humor:
+    # en los tonos serios no se usa y los GIFs salen de Giphy genérico.
+    library = None
+    if tone == "humor":
+        library = GifLibrary.from_env(args.library.expanduser().resolve() if args.library else None)
     if library is not None:
         from src.sources import giphy_priority_users
 
@@ -163,7 +181,7 @@ def run(argv: list[str] | None = None) -> int:
         if users and os.environ.get("GIPHY_API_KEY"):
             library.sync_giphy_users(users, os.environ["GIPHY_API_KEY"])
         library.refresh()
-    elif reactions:
+    elif reactions and tone == "humor":
         logger.warning("Sin biblioteca (define GIF_LIBRARY_DIR en .env o usa --library): todo saldrá de Giphy")
 
     # 1) Transcripción
@@ -181,7 +199,7 @@ def run(argv: list[str] | None = None) -> int:
 
     # 2) Análisis con LLM
     scenes_json = output / "scenes.json"
-    if args.reuse and scenes_json.is_file() and _scenes_mode(scenes_json) == args.mode:
+    if args.reuse and scenes_json.is_file() and _scenes_mode(scenes_json) == (f"reactions:{tone}" if reactions else args.mode):
         logger.info("[2/4] Reutilizando %s", scenes_json.name)
         scenes = load_scenes(scenes_json)
     else:
@@ -193,7 +211,7 @@ def run(argv: list[str] | None = None) -> int:
             if not words:
                 logger.error("transcript.json no tiene tiempos por palabra; vuelve a transcribir sin --reuse.")
                 return 1
-            scenes = ReactionAnalyzer(provider).analyze(
+            scenes = ReactionAnalyzer(provider, tone=tone).analyze(
                 words,
                 output,
                 script_text=script_text,
@@ -215,7 +233,7 @@ def run(argv: list[str] | None = None) -> int:
     # para que no queden archivos huérfanos con otra numeración.
     for old in assets_dir.glob("broll_*.*"):
         old.unlink(missing_ok=True)
-    fetcher = AssetFetcher(assets_dir, library=library)
+    fetcher = AssetFetcher(assets_dir, library=library, tone=tone)
     if reactions:
         # Las imágenes y GIFs sin movimiento duran menos: su fragmento se reparte entre varios.
         fetcher.static_max_sec = float(os.environ.get("GIF_STATIC_MAX_SEC", "2.0") or 2.0)
@@ -234,6 +252,8 @@ def run(argv: list[str] | None = None) -> int:
         audio_path=audio,
         total_duration_sec=segments[-1].end_sec,
         layout=layout,
+        calm=tone == "ultra_serio",
+        cuts=tone == "serio",
     )
     logger.info("Listo: %s", timeline)
     return 0
