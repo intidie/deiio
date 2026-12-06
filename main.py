@@ -1,0 +1,174 @@
+"""auto-broll: genera B-roll sincronizado + timeline.xml (XMEML v4) para Premiere Pro.
+
+Flujo:
+    audio (.mp3/.wav) ──► transcriber (faster-whisper) ──► transcript.json
+                     [+ guion .txt opcional]
+                         ──► analyzer (Groq / Ollama) ──► scenes.json
+                         ──► fetcher (DDG / Pexels)   ──► assets/broll_NNN.*
+                         ──► exporter                 ──► timeline.xml
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+SUPPORTED_AUDIO = {".mp3", ".wav"}
+
+logger = logging.getLogger("auto-broll")
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="auto-broll",
+        description=(
+            "Descarga B-roll sincronizado con la locución de LaFe-tool y "
+            "exporta timeline.xml (XMEML v4, 1080x1920 @ 30fps) para Premiere Pro."
+        ),
+    )
+    parser.add_argument("--audio", required=True, type=Path, help="Audio de locución (.mp3 o .wav).")
+    parser.add_argument("--script", type=Path, default=None, help="Guion original (.txt) opcional.")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Carpeta de salida (por defecto ./output_<nombre_audio>).",
+    )
+    parser.add_argument(
+        "--provider",
+        choices=("cloud", "local"),
+        default="cloud",
+        help="cloud = Groq (llama-3.3-70b), local = Ollama (qwen2.5:7b).",
+    )
+    parser.add_argument(
+        "--whisper-model",
+        default="base",
+        help="Modelo de faster-whisper (tiny, base, small, medium, large-v3...). Por defecto: base.",
+    )
+    parser.add_argument(
+        "--reuse",
+        action="store_true",
+        help="Reutiliza transcript.json / scenes.json existentes en la carpeta de salida.",
+    )
+    parser.add_argument("-v", "--verbose", action="store_true", help="Logs detallados.")
+    return parser.parse_args(argv)
+
+
+def validate_inputs(args: argparse.Namespace) -> tuple[Path, Path | None, Path]:
+    audio: Path = args.audio.expanduser().resolve()
+    if not audio.is_file():
+        raise SystemExit(f"[error] No existe el audio: {audio}")
+    if audio.suffix.lower() not in SUPPORTED_AUDIO:
+        raise SystemExit(f"[error] Formato no soportado '{audio.suffix}'. Usa .mp3 o .wav.")
+
+    script: Path | None = None
+    if args.script is not None:
+        script = args.script.expanduser().resolve()
+        if not script.is_file():
+            raise SystemExit(f"[error] No existe el guion: {script}")
+
+    output: Path = (args.output or Path.cwd() / f"output_{audio.stem}").expanduser().resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    return audio, script, output
+
+
+def read_script(path: Path) -> str:
+    """Lee el guion tolerando UTF-8 con BOM y archivos guardados en ANSI (cp1252)."""
+    for encoding in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            return path.read_text(encoding=encoding).strip()
+        except UnicodeDecodeError:
+            continue
+    return path.read_text(encoding="utf-8", errors="replace").strip()
+
+
+def run(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    # Silencia librerías ruidosas salvo en modo verbose.
+    if not args.verbose:
+        for noisy in ("httpx", "httpcore", "urllib3", "faster_whisper", "primp", "ddgs", "duckduckgo_search"):
+            logging.getLogger(noisy).setLevel(logging.WARNING)
+
+    load_dotenv()
+    audio, script_path, output = validate_inputs(args)
+    logger.info("Audio:   %s", audio)
+    logger.info("Guion:   %s", script_path or "(no) -> solo transcripción")
+    logger.info("Salida:  %s", output)
+
+    # Imports diferidos: --help funciona aunque falten dependencias pesadas.
+    from src.analyzer import SceneAnalyzer, get_provider, load_scenes
+    from src.exporter import export_timeline
+    from src.fetcher import AssetFetcher
+    from src.transcriber import load_transcript, transcribe
+
+    # 1) Transcripción
+    transcript_json = output / "transcript.json"
+    if args.reuse and transcript_json.is_file():
+        logger.info("[1/4] Reutilizando %s", transcript_json.name)
+        segments = load_transcript(transcript_json)
+    else:
+        logger.info("[1/4] Transcribiendo con faster-whisper (%s)...", args.whisper_model)
+        segments = transcribe(audio, output, model_size=args.whisper_model)
+    if not segments:
+        logger.error("La transcripción no produjo segmentos. ¿El audio tiene voz?")
+        return 1
+    logger.info("      %d segmentos (%.1fs)", len(segments), segments[-1].end_sec)
+
+    # 2) Análisis con LLM
+    scenes_json = output / "scenes.json"
+    if args.reuse and scenes_json.is_file():
+        logger.info("[2/4] Reutilizando %s", scenes_json.name)
+        scenes = load_scenes(scenes_json)
+    else:
+        script_text = read_script(script_path) if script_path else None
+        provider = get_provider(args.provider)
+        logger.info("[2/4] Generando escenas con %s (%s)...", args.provider, provider.model)
+        scenes = SceneAnalyzer(provider).analyze(segments, output, script_text=script_text)
+    if not scenes:
+        logger.error("El LLM no generó escenas válidas.")
+        return 1
+    logger.info("      %d escenas", len(scenes))
+
+    # 3) Descarga de recursos
+    logger.info("[3/4] Descargando recursos en %s", output / "assets")
+    assets = AssetFetcher(output / "assets").fetch_all(scenes)
+    logger.info("      %d/%d recursos descargados", len(assets), len(scenes))
+    if not assets:
+        logger.error("No se pudo descargar ningún recurso; no se genera timeline.xml.")
+        return 1
+
+    # 4) Exportación XMEML
+    logger.info("[4/4] Exportando timeline.xml")
+    timeline = export_timeline(
+        assets,
+        output / "timeline.xml",
+        sequence_name=f"auto-broll_{audio.stem}",
+        audio_path=audio,
+        total_duration_sec=segments[-1].end_sec,
+    )
+    logger.info("Listo: %s", timeline)
+    return 0
+
+
+def main() -> None:
+    try:
+        sys.exit(run())
+    except KeyboardInterrupt:
+        logger.warning("Cancelado por el usuario.")
+        sys.exit(130)
+    except RuntimeError as exc:  # errores de configuración (API key, Ollama caído, etc.)
+        logger.error("%s", exc)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
