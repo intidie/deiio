@@ -269,6 +269,9 @@ class GifLibrary:
         for gone in set(self.entries) - present:
             del self.entries[gone]
         self._load_notes()
+        from .sources import giphy_priority_users
+
+        self.mark_favorites(giphy_priority_users())
         return [e for e in self.entries.values() if e.tag_version < TAG_VERSION]
 
     def _load_notes(self) -> None:
@@ -471,11 +474,17 @@ class GifLibrary:
             state["ids"] = sorted(known)
             state["synced"] = time.time()
             self.save()
-        # Marca como favoritos los GIFs de estos usuarios que ya estuvieran en la biblioteca.
-        for entry in self.entries.values():
-            if entry.source.startswith("giphy:@") and entry.source[7:] in favorites:
-                entry.favorite = True
+        self.mark_favorites(users)
         return added
+
+    def mark_favorites(self, users: list[str]) -> None:
+        """Favoritos: lo descargado de esos usuarios y los archivos cuyo nombre los menciona
+        (p. ej. "Itsburger010 GIF.gif" bajado a mano)."""
+        names = [u.lower() for u in users]
+        for entry in self.entries.values():
+            from_user = entry.source.startswith("giphy:@") and entry.source[7:] in names
+            if from_user or any(n in entry.file.lower() for n in names):
+                entry.favorite = True
 
     # ---------------------------------------------------------- consulta
     def catalog(self, limit: int = 600) -> list[str]:
