@@ -17,7 +17,9 @@ import io
 import json
 import logging
 import os
+import math
 import shutil
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -106,6 +108,32 @@ def probe_video(path: Path) -> tuple[int | None, int | None, float | None]:
 # --------------------------------------------------------------------------- #
 # Fetcher
 # --------------------------------------------------------------------------- #
+def is_static(asset: Asset) -> bool:
+    """True si el recurso no se mueve: imagen, GIF de un fotograma o fotogramas casi idénticos."""
+    if asset.media_kind == "image":
+        return True
+    try:
+        import av
+        from PIL import ImageChops, ImageStat
+
+        first = None
+        count = 0
+        with av.open(str(asset.path)) as container:
+            for frame in container.decode(video=0):
+                img = frame.to_image().convert("L").resize((64, 64))
+                count += 1
+                if first is None:
+                    first = img
+                elif ImageStat.Stat(ImageChops.difference(first, img)).mean[0] > 3.0:
+                    return False
+                if count >= 90:
+                    break
+        return True
+    except Exception as exc:  # noqa: BLE001 - si no se puede leer, se trata como animado
+        logger.debug("No se pudo analizar el movimiento de %s: %s", asset.path, exc)
+        return False
+
+
 class DownloadError(Exception):
     """Error recuperable al descargar o validar un candidato."""
 
@@ -128,6 +156,8 @@ class AssetFetcher:
         self._search_cache: dict[tuple[str, str, str], list[Candidate]] = {}
         self._used_urls: set[str] = set()
         self._recent_library: list[str] = []
+        #: Si > 0, un recurso sin movimiento que dure más se reparte con otros GIFs.
+        self.static_max_sec: float = 0.0
         self.assets_dir = Path(assets_dir)
         self.assets_dir.mkdir(parents=True, exist_ok=True)
         self.min_width = min_width
@@ -184,12 +214,23 @@ class AssetFetcher:
         total = len(ordered)
         assets: list[Asset] = []
         missing: list[int] = []
-        for index, scene in enumerate(ordered, start=1):
+        index = 0
+        queue = list(ordered)
+        split_rests: set[int] = set()
+        while queue:
+            scene = queue.pop(0)
+            index += 1
             try:
                 asset = self.fetch_scene(scene, index)
             except Exception:  # la pipeline nunca debe caer por una escena
                 logger.exception("Error inesperado en la escena %s", scene.id)
                 asset = None
+            if asset is None and scene.id in split_rests and assets:
+                # No hubo con qué sustituir la imagen fija: se queda todo el fragmento.
+                assets[-1].scene = replace(assets[-1].scene, end_sec=scene.end_sec)
+                total -= 1
+                index -= 1
+                continue
             if asset is None:
                 missing.append(scene.id)
                 logger.warning(
@@ -197,11 +238,22 @@ class AssetFetcher:
                     index, total, scene.visual_type, scene.search_query,
                 )
                 continue
+            static = self.static_max_sec > 0 and is_static(asset)
+            if static and scene.duration > self.static_max_sec * 1.4:
+                # Sin movimiento: se queda solo un trozo y el resto pasa a otros GIFs.
+                pieces = math.ceil(scene.duration / self.static_max_sec)
+                step = scene.duration / pieces
+                cut = round(scene.start_sec + step, 3)
+                rest = replace(scene, id=scene.id * 100 + 1, start_sec=cut, asset_hint="")
+                asset.scene = replace(scene, end_sec=cut)
+                queue.insert(0, rest)
+                split_rests.add(rest.id)
+                total += 1
             assets.append(asset)
             logger.info(
-                '[%d/%d] %s: "%s" -> %s (%s)',
+                '[%d/%d] %s: "%s" -> %s (%s%s)',
                 index, total, scene.visual_type, scene.search_query,
-                asset.path.name, asset.extra.get("provider", "?"),
+                asset.path.name, asset.extra.get("provider", "?"), ", estático" if static else "",
             )
         self._write_manifest(assets, missing)
         return assets

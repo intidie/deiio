@@ -58,7 +58,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=("reactions", "classic"),
         default="reactions",
         help=(
-            "reactions (por defecto) = un GIF de reacción cada 3-5 palabras, biblioteca local "
+            "reactions (por defecto) = un GIF de reacción cada 2-3 palabras, biblioteca local "
             "primero y Giphy después; classic = escenas de 1.5-6 s con memes, imágenes y vídeo stock."
         ),
     )
@@ -70,10 +70,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--layout",
-        choices=("square", "cover"),
+        choices=("original", "square", "cover"),
         default=None,
-        help="square = cuadro 1:1 de 1080 centrado; cover = pantalla completa. "
-             "Por defecto: square en modo reactions, cover en classic.",
+        help="original = proporción original del GIF, centrado; square = cuadro 1:1 centrado; "
+             "cover = pantalla completa. Por defecto: original en reactions, cover en classic.",
     )
     parser.add_argument(
         "--reuse",
@@ -151,7 +151,7 @@ def run(argv: list[str] | None = None) -> int:
     from src.transcriber import load_transcript, load_words, transcribe
 
     reactions = args.mode == "reactions"
-    layout = args.layout or ("square" if reactions else "cover")
+    layout = args.layout or ("original" if reactions else "cover")
     logger.info("Modo:    %s (encuadre %s)", args.mode, layout)
 
     # Biblioteca local (se sincroniza y etiqueta lo nuevo con Gemini).
@@ -215,8 +215,12 @@ def run(argv: list[str] | None = None) -> int:
     # para que no queden archivos huérfanos con otra numeración.
     for old in assets_dir.glob("broll_*.*"):
         old.unlink(missing_ok=True)
-    assets = AssetFetcher(assets_dir, library=library).fetch_all(scenes)
-    logger.info("      %d/%d recursos descargados", len(assets), len(scenes))
+    fetcher = AssetFetcher(assets_dir, library=library)
+    if reactions:
+        # Las imágenes y GIFs sin movimiento duran menos: su fragmento se reparte entre varios.
+        fetcher.static_max_sec = float(os.environ.get("GIF_STATIC_MAX_SEC", "0.5") or 0.5)
+    assets = fetcher.fetch_all(scenes)
+    logger.info("      %d clips para %d fragmentos (las imágenes fijas se reparten con otros GIFs)", len(assets), len(scenes))
     if not assets:
         logger.error("No se pudo descargar ningún recurso; no se genera timeline.xml.")
         return 1

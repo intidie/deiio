@@ -728,19 +728,19 @@ def load_scenes(path: Path) -> list[Scene]:
 
 
 # --------------------------------------------------------------------------- #
-# Modo "reacciones": un GIF cada 3-5 palabras
+# Modo "reacciones": un GIF cada 2-3 palabras (GIF_WORDS_MIN / GIF_WORDS_MAX)
 # --------------------------------------------------------------------------- #
-REACTIONS_MIN_WORDS = 3
-REACTIONS_MAX_WORDS = 5
-REACTIONS_MIN_SEC = 0.6
+REACTIONS_MIN_WORDS = int(os.environ.get("GIF_WORDS_MIN", "2") or 2)
+REACTIONS_MAX_WORDS = int(os.environ.get("GIF_WORDS_MAX", "3") or 3)
+REACTIONS_MIN_SEC = 0.45
 REACTIONS_BATCH = 60
 _BREAK_PUNCT = (".", ",", ";", ":", "?", "!", "…")
 
-REACTIONS_SYSTEM_PROMPT = """Eres un editor de reels de humor en español. Pones GIFs de reacción graciosos, del estilo de los que la gente usa en los comentarios de Instagram, encima de la narración. Cada GIF dura solo 3-5 palabras.
+REACTIONS_SYSTEM_PROMPT = """Eres un editor de reels de humor en español. Pones GIFs de reacción graciosos, del estilo de los que la gente usa en los comentarios de Instagram, encima de la narración. Cada GIF dura solo 2-3 palabras: cambian muy rápido.
 
 Recibirás:
 - BIBLIOTECA: GIFs locales disponibles, uno por línea: "#<número> :: <título> | <emoción> | <etiquetas> | usar: ...". Los que terminan en "| FAVORITO" son de los creadores preferidos del usuario.
-- FRAGMENTOS: la narración partida en trozos de 3-5 palabras, con "id" y "text".
+- FRAGMENTOS: la narración partida en trozos de 2-3 palabras, con "id" y "text".
 - A veces, ESTILO DEL USUARIO: cómo es su humor. Síguelo por encima de todo; las "NOTA DEL USUARIO" de la biblioteca también mandan sobre la descripción automática.
 
 Cada GIF de la biblioteca trae "usar:", que dice en qué situación funciona como chiste. Úsalo: busca el subtexto, la ironía o la exageración de cada fragmento, no la palabra literal. Evita lo genérico y lo obvio (no pongas "dinero" cada vez que se dice dinero); mejor una reacción inesperada que encaje con el tono.
@@ -835,28 +835,6 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
-def _randomize_every_nth(scenes: list[Scene], library_files: list[str]) -> int:
-    """Cada ``GIF_RANDOM_EVERY`` GIFs (5), con probabilidad ``GIF_RANDOM_CHANCE`` (0.5),
-    sustituye la elección del LLM por un GIF al azar de la biblioteca: rompe la
-    previsibilidad y da sorpresas. ``GIF_RANDOM_CHANCE=0`` lo desactiva."""
-    every = _env_int("GIF_RANDOM_EVERY", 5)
-    chance = min(max(_env_float("GIF_RANDOM_CHANCE", 0.5), 0.0), 1.0)
-    if every < 1 or chance <= 0 or not library_files:
-        return 0
-    count = 0
-    for idx in range(every - 1, len(scenes), every):
-        if random.random() >= chance:
-            continue
-        neighbours = {
-            scenes[j].asset_hint.lower() for j in (idx - 2, idx - 1, idx + 1, idx + 2) if 0 <= j < len(scenes)
-        }
-        options = [f for f in library_files if f.lower() not in neighbours]
-        if options:
-            scenes[idx].asset_hint = random.choice(options)
-            count += 1
-    return count
-
-
 _ES_STOPWORDS = {
     "que", "de", "la", "el", "en", "y", "a", "los", "las", "un", "una", "unos", "unas", "por", "con",
     "para", "es", "se", "no", "lo", "al", "del", "su", "sus", "como", "más", "mas", "pero", "o", "si",
@@ -902,7 +880,7 @@ def _shortlist(catalog: list[tuple[str, str, bool]], batch_text: str, budget: in
 
 
 class ReactionAnalyzer:
-    """Asigna un GIF de reacción (biblioteca local o búsqueda en Giphy) a cada 3-5 palabras."""
+    """Asigna un GIF de reacción (biblioteca local o búsqueda en Giphy) a cada 2-3 palabras."""
 
     def __init__(self, provider: LLMProvider) -> None:
         self.provider = provider
@@ -925,14 +903,14 @@ class ReactionAnalyzer:
         real_names = {f.lower(): f for f in (library_files or set())}
         by_number = {f"#{i + 1}": file for i, (file, _, _) in enumerate(catalog)}
         logger.info(
-            "Modo reacciones: %d fragmentos de 3-5 palabras; biblioteca con %d GIFs",
-            len(timings), len(catalog),
+            "Modo reacciones: %d fragmentos de %d-%d palabras; biblioteca con %d GIFs",
+            len(timings), REACTIONS_MIN_WORDS, REACTIONS_MAX_WORDS, len(catalog),
         )
 
         budget = _env_int("LLM_INPUT_TOKENS", INPUT_TOKEN_BUDGET.get(self.provider.name, DEFAULT_TOKEN_BUDGET))
         full_catalog_cost = sum(_estimate_tokens(desc) + 4 for _, desc, _ in catalog)
         # Con presupuesto corto, tandas más pequeñas: cada tanda recibe su propia selección del catálogo.
-        batch_size = REACTIONS_BATCH if full_catalog_cost + 2500 <= budget else 12
+        batch_size = REACTIONS_BATCH if full_catalog_cost + 2500 <= budget else 15
         if batch_size != REACTIONS_BATCH:
             logger.info(
                 "El catálogo (~%d tokens) no cabe entero en %s: cada tanda de %d fragmentos recibe los GIFs más afines",
@@ -989,10 +967,6 @@ class ReactionAnalyzer:
                 id=i, text_segment=text, start_sec=start_sec, end_sec=end_sec,
                 visual_type="meme", search_query=query, animation="static", asset_hint=hint,
             ))
-        randomized = _randomize_every_nth(scenes, sorted(real_names.values()))
-        if randomized:
-            logger.info("Reacciones: %d GIF(s) al azar (cada %s.º, probabilidad %s)",
-                        randomized, _env_int("GIF_RANDOM_EVERY", 5), _env_float("GIF_RANDOM_CHANCE", 0.5))
         missing = len(timings) - len(picks)
         if missing:
             logger.warning("El LLM no asignó GIF a %d fragmento(s); usarán una búsqueda genérica", missing)

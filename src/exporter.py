@@ -46,7 +46,20 @@ def _square_size() -> int:
 
 #: Lado del cuadro 1:1 del diseño "square" (centrado en la secuencia vertical).
 SQUARE_SIZE = _square_size()
-LAYOUTS = ("cover", "square")
+LAYOUTS = ("original", "square", "cover")
+
+
+def _box() -> tuple[int, int]:
+    """Caja máxima del GIF en modo ``original`` (``GIF_MAX_WIDTH`` x ``GIF_MAX_HEIGHT``)."""
+    def read(name: str, default: int, top: int) -> int:
+        try:
+            return min(max(int(os.environ.get(name, default)), 200), top)
+        except ValueError:
+            return default
+    return read("GIF_MAX_WIDTH", SEQ_WIDTH, SEQ_WIDTH), read("GIF_MAX_HEIGHT", SEQ_HEIGHT, SEQ_HEIGHT)
+
+
+BOX_WIDTH, BOX_HEIGHT = _box()
 
 
 # ---------------------------------------------------------------------------
@@ -314,7 +327,12 @@ def _clipitem(
     _sub(source, "trackindex", 1)
 
     animation = asset.scene.animation if animate else "static"
-    if layout == "square":
+    if layout == "original":
+        # Proporción original, sin recortes, centrado: lo más grande que quepa en la caja
+        # (por defecto 1080 de ancho x 1920 de alto: un GIF horizontal ocupa todo el ancho).
+        w, h = asset.width or BOX_WIDTH, asset.height or BOX_WIDTH
+        _motion_filter(clip, animation, min(BOX_WIDTH / w, BOX_HEIGHT / h) * 100.0, length)
+    elif layout == "square":
         # Cuadro 1:1 de SQUARE_SIZE centrado: el lado corto ocupa 1080 px y el
         # sobrante se recorta a partes iguales (sin deformar).
         short_side = min(asset.width or SQUARE_SIZE, asset.height or SQUARE_SIZE)
