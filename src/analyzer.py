@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import random
 import re
 import time
 from abc import ABC
@@ -116,8 +117,11 @@ class LLMProvider(ABC):
             raise ValueError("La respuesta JSON no es un objeto")
         return data
 
-    def complete_json(self, system: str, user: str) -> dict[str, Any]:
-        """Envía el prompt y devuelve la respuesta parseada como dict."""
+    def complete_json(self, system: str, user: str, schema: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Envía el prompt y devuelve la respuesta parseada como dict.
+
+        ``schema`` solo lo usan los proveedores que validan contra JSON Schema (Claude Code).
+        """
         last_exc: Exception | None = None
         for attempt in range(1, MAX_RETRIES + 1):
             kwargs: dict[str, Any] = {
@@ -408,7 +412,7 @@ class ClaudeCodeProvider(LLMProvider):
             api_key="",
         )
 
-    def complete_json(self, system: str, user: str) -> dict[str, Any]:
+    def complete_json(self, system: str, user: str, schema: dict[str, Any] | None = None) -> dict[str, Any]:
         import subprocess
         import tempfile
 
@@ -420,7 +424,7 @@ class ClaudeCodeProvider(LLMProvider):
             "--strict-mcp-config",
             "--model", self.model,
             "--system-prompt", system,
-            "--json-schema", json.dumps(SCENES_JSON_SCHEMA),
+            "--json-schema", json.dumps(schema or SCENES_JSON_SCHEMA),
         ]
         last_error = ""
         for attempt in range(1, MAX_RETRIES + 1):
@@ -721,3 +725,286 @@ def load_scenes(path: Path) -> list[Scene]:
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     items = data["scenes"] if isinstance(data, dict) else data
     return [Scene.from_dict(item) for item in items]
+
+
+# --------------------------------------------------------------------------- #
+# Modo "reacciones": un GIF cada 3-5 palabras
+# --------------------------------------------------------------------------- #
+REACTIONS_MIN_WORDS = 3
+REACTIONS_MAX_WORDS = 5
+REACTIONS_MIN_SEC = 0.6
+REACTIONS_BATCH = 60
+_BREAK_PUNCT = (".", ",", ";", ":", "?", "!", "…")
+
+REACTIONS_SYSTEM_PROMPT = """Eres un editor de reels de humor en español. Pones GIFs de reacción graciosos, del estilo de los que la gente usa en los comentarios de Instagram, encima de la narración. Cada GIF dura solo 3-5 palabras.
+
+Recibirás:
+- BIBLIOTECA: GIFs locales disponibles, uno por línea: "#<número> :: <título> | <emoción> | <etiquetas> | usar: ...". Los que terminan en "| FAVORITO" son de los creadores preferidos del usuario.
+- FRAGMENTOS: la narración partida en trozos de 3-5 palabras, con "id" y "text".
+- A veces, ESTILO DEL USUARIO: cómo es su humor. Síguelo por encima de todo; las "NOTA DEL USUARIO" de la biblioteca también mandan sobre la descripción automática.
+
+Cada GIF de la biblioteca trae "usar:", que dice en qué situación funciona como chiste. Úsalo: busca el subtexto, la ironía o la exageración de cada fragmento, no la palabra literal. Evita lo genérico y lo obvio (no pongas "dinero" cada vez que se dice dinero); mejor una reacción inesperada que encaje con el tono.
+
+Para CADA fragmento devuelve un GIF:
+- Prioriza los GIFs FAVORITO: si uno encaja razonablemente, elígelo antes que cualquier otro.
+- Después, prioriza el resto de la BIBLIOTECA: si un GIF encaja con lo que se dice o con la emoción del momento, pon su número en "library_file" (ej.: "#12").
+- Si ninguno encaja bien, deja "library_file" vacío y pon en "search_query" una búsqueda EN INGLÉS para GIPHY, de 1 a 4 palabras, como la escribiría alguien buscando un GIF de reacción (ej.: "facepalm", "mind blown", "slow clap", "this is fine", "crying laughing", "money flying").
+- Rellena SIEMPRE "search_query", aunque elijas un archivo de la biblioteca (sirve de respaldo).
+- Busca el humor y la reacción emocional, no ilustrar literalmente cada palabra.
+- No repitas el mismo GIF en fragmentos seguidos y varía a lo largo del video; un mismo GIF puede volver a salir más adelante si encaja muy bien.
+
+Responde SOLO con JSON: {"scenes": [{"id": 1, "library_file": "#12", "search_query": "facepalm"}, {"id": 2, "library_file": "", "search_query": "slow clap"}]}"""
+
+REACTIONS_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "scenes": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer"},
+                    "library_file": {"type": "string"},
+                    "search_query": {"type": "string"},
+                },
+                "required": ["id", "library_file", "search_query"],
+            },
+        }
+    },
+    "required": ["scenes"],
+}
+
+
+def group_words(
+    words: list[dict[str, Any]],
+    min_words: int = REACTIONS_MIN_WORDS,
+    max_words: int = REACTIONS_MAX_WORDS,
+    min_sec: float = REACTIONS_MIN_SEC,
+) -> list[list[dict[str, Any]]]:
+    """Agrupa palabras en fragmentos de ``min_words``-``max_words``.
+
+    Corta antes en la puntuación (si ya hay ``min_words``) y nunca supera
+    ``max_words``. Un fragmento final demasiado corto (en palabras o en tiempo)
+    se une al anterior.
+    """
+    groups: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    for word in words:
+        current.append(word)
+        text = str(word["word"])
+        sentence_end = text.endswith((".", "?", "!", "…"))
+        if len(current) >= max_words or (
+            len(current) >= min_words and text.endswith(_BREAK_PUNCT)
+        ) or (sentence_end and len(current) >= 2):
+            groups.append(current)
+            current = []
+    if current:
+        groups.append(current)
+    # Fusiona fragmentos demasiado cortos con el anterior.
+    merged: list[list[dict[str, Any]]] = []
+    for group in groups:
+        too_short = len(group) < min_words or (group[-1]["end"] - group[0]["start"]) < min_sec
+        if merged and too_short and len(merged[-1]) + len(group) <= max_words + 2:
+            merged[-1] = merged[-1] + group
+        else:
+            merged.append(group)
+    return merged
+
+
+def groups_to_timings(groups: list[list[dict[str, Any]]]) -> list[tuple[float, float, str]]:
+    """(inicio, fin, texto) por fragmento; cada uno dura hasta que empieza el siguiente."""
+    timings: list[tuple[float, float, str]] = []
+    for i, group in enumerate(groups):
+        start = float(group[0]["start"])
+        end = float(groups[i + 1][0]["start"]) if i + 1 < len(groups) else float(group[-1]["end"])
+        timings.append((round(start, 3), round(max(end, start + 0.1), 3), " ".join(w["word"] for w in group)))
+    return timings
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+def _randomize_every_nth(scenes: list[Scene], library_files: list[str]) -> int:
+    """Cada ``GIF_RANDOM_EVERY`` GIFs (5), con probabilidad ``GIF_RANDOM_CHANCE`` (0.5),
+    sustituye la elección del LLM por un GIF al azar de la biblioteca: rompe la
+    previsibilidad y da sorpresas. ``GIF_RANDOM_CHANCE=0`` lo desactiva."""
+    every = _env_int("GIF_RANDOM_EVERY", 5)
+    chance = min(max(_env_float("GIF_RANDOM_CHANCE", 0.5), 0.0), 1.0)
+    if every < 1 or chance <= 0 or not library_files:
+        return 0
+    count = 0
+    for idx in range(every - 1, len(scenes), every):
+        if random.random() >= chance:
+            continue
+        neighbours = {
+            scenes[j].asset_hint.lower() for j in (idx - 2, idx - 1, idx + 1, idx + 2) if 0 <= j < len(scenes)
+        }
+        options = [f for f in library_files if f.lower() not in neighbours]
+        if options:
+            scenes[idx].asset_hint = random.choice(options)
+            count += 1
+    return count
+
+
+_ES_STOPWORDS = {
+    "que", "de", "la", "el", "en", "y", "a", "los", "las", "un", "una", "unos", "unas", "por", "con",
+    "para", "es", "se", "no", "lo", "al", "del", "su", "sus", "como", "más", "mas", "pero", "o", "si",
+    "ya", "le", "les", "me", "te", "mi", "tu", "yo", "muy", "cuando", "algo", "alguien", "este", "esta",
+    "eso", "esto", "ese", "esa", "hay", "son", "fue", "ser", "está", "están", "todo", "toda", "porque",
+}
+
+#: Tokens de entrada que admite cada proveedor por petición. Groq gratis limita a
+#: ~8000 tokens/minuto (entrada + salida); los demás aceptan catálogos enormes.
+INPUT_TOKEN_BUDGET = {"groq": 5500, "ollama": 6000}
+DEFAULT_TOKEN_BUDGET = 200_000
+
+
+def _estimate_tokens(text: str) -> int:
+    return len(text) // 3 + 1  # estimación conservadora para español y nombres raros
+
+
+def _words(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-záéíóúñü0-9]+", text.lower()) if len(w) > 2 and w not in _ES_STOPWORDS}
+
+
+def _shortlist(catalog: list[tuple[str, str, bool]], batch_text: str, budget: int) -> list[int]:
+    """Índices del catálogo que caben en ``budget`` tokens, los más afines primero.
+
+    Afinidad = palabras en común entre los fragmentos y la descripción del GIF,
+    más un plus a los favoritos y algo de azar para que no salgan siempre los mismos.
+    """
+    wanted = _words(batch_text)
+    scored = []
+    for i, (_, line, favorite) in enumerate(catalog):
+        score = len(wanted & _words(line)) + (1.5 if favorite else 0.0) + random.random() * 1.2
+        scored.append((score, i))
+    scored.sort(reverse=True)
+    chosen: list[int] = []
+    used = 0
+    for _, i in scored:
+        cost = _estimate_tokens(catalog[i][1]) + 4
+        if used + cost > budget:
+            continue
+        chosen.append(i)
+        used += cost
+    return sorted(chosen)
+
+
+class ReactionAnalyzer:
+    """Asigna un GIF de reacción (biblioteca local o búsqueda en Giphy) a cada 3-5 palabras."""
+
+    def __init__(self, provider: LLMProvider) -> None:
+        self.provider = provider
+
+    def analyze(
+        self,
+        words: list[dict[str, Any]],
+        output_dir: Path,
+        script_text: str | None = None,
+        library_catalog: list[str] | None = None,
+        library_files: set[str] | None = None,
+        style_notes: str = "",
+    ) -> list[Scene]:
+        timings = groups_to_timings(group_words(words))
+        # Catálogo con números cortos (#1, #2...) en vez de nombres de archivo: ahorra tokens.
+        catalog: list[tuple[str, str, bool]] = []
+        for line in library_catalog or []:
+            file, _, desc = line.partition(" :: ")
+            catalog.append((file.strip(), desc.strip(), desc.rstrip().endswith("FAVORITO")))
+        real_names = {f.lower(): f for f in (library_files or set())}
+        by_number = {f"#{i + 1}": file for i, (file, _, _) in enumerate(catalog)}
+        logger.info(
+            "Modo reacciones: %d fragmentos de 3-5 palabras; biblioteca con %d GIFs",
+            len(timings), len(catalog),
+        )
+
+        budget = _env_int("LLM_INPUT_TOKENS", INPUT_TOKEN_BUDGET.get(self.provider.name, DEFAULT_TOKEN_BUDGET))
+        full_catalog_cost = sum(_estimate_tokens(desc) + 4 for _, desc, _ in catalog)
+        # Con presupuesto corto, tandas más pequeñas: cada tanda recibe su propia selección del catálogo.
+        batch_size = REACTIONS_BATCH if full_catalog_cost + 2500 <= budget else 12
+        if batch_size != REACTIONS_BATCH:
+            logger.info(
+                "El catálogo (~%d tokens) no cabe entero en %s: cada tanda de %d fragmentos recibe los GIFs más afines",
+                full_catalog_cost, self.provider.name, batch_size,
+            )
+
+        picks: dict[int, dict[str, Any]] = {}
+        for start in range(0, len(timings), batch_size):
+            batch = [
+                {"id": i + 1, "text": text}
+                for i, (_, _, text) in enumerate(timings)
+                if start <= i < start + batch_size
+            ]
+            parts = []
+            if script_text and script_text.strip():
+                parts.append(
+                    "GUION ORIGINAL (para entender el contexto y el tono; ignora sus tiempos):\n<<<\n"
+                    + script_text.strip() + "\n>>>"
+                )
+            if style_notes.strip():
+                parts.append("ESTILO DEL USUARIO:\n" + style_notes.strip())
+            fragments = "FRAGMENTOS:\n" + json.dumps(batch, ensure_ascii=False, indent=1)
+            fixed = _estimate_tokens(REACTIONS_SYSTEM_PROMPT + "\n".join(parts) + fragments) + 60 * len(batch)
+            indexes = _shortlist(catalog, " ".join(b["text"] for b in batch), budget - fixed)
+            lines = [f"#{i + 1} :: {catalog[i][1]}" for i in indexes]
+            parts.append("BIBLIOTECA:\n" + ("\n".join(lines) if lines else "(vacía: usa siempre search_query)"))
+            parts.append(fragments)
+            parts.append('Devuelve {"scenes": [...]} con un elemento por fragmento.')
+            try:
+                data = self.provider.complete_json(
+                    REACTIONS_SYSTEM_PROMPT, "\n\n".join(parts), schema=REACTIONS_JSON_SCHEMA
+                )
+            except LLMResponseError as exc:
+                logger.warning("%s", exc)
+                data = {}
+            for item in data.get("scenes") or []:
+                try:
+                    picks[int(item["id"])] = item
+                except (KeyError, TypeError, ValueError):
+                    continue
+
+        scenes: list[Scene] = []
+        used_library = 0
+        for i, (start_sec, end_sec, text) in enumerate(timings, start=1):
+            item = picks.get(i, {})
+            raw = str(item.get("library_file") or "").strip()
+            number = "#" + raw.lstrip("#").split()[0] if raw and raw.lstrip("#")[:1].isdigit() else ""
+            hint = by_number.get(number) or real_names.get(raw.lower(), "")
+            if raw and not hint:
+                logger.debug("El LLM eligió un GIF que no existe: %r", raw)
+            used_library += bool(hint)
+            query = str(item.get("search_query") or "").strip() or "reaction"
+            scenes.append(Scene(
+                id=i, text_segment=text, start_sec=start_sec, end_sec=end_sec,
+                visual_type="meme", search_query=query, animation="static", asset_hint=hint,
+            ))
+        randomized = _randomize_every_nth(scenes, sorted(real_names.values()))
+        if randomized:
+            logger.info("Reacciones: %d GIF(s) al azar (cada %s.º, probabilidad %s)",
+                        randomized, _env_int("GIF_RANDOM_EVERY", 5), _env_float("GIF_RANDOM_CHANCE", 0.5))
+        missing = len(timings) - len(picks)
+        if missing:
+            logger.warning("El LLM no asignó GIF a %d fragmento(s); usarán una búsqueda genérica", missing)
+        logger.info("Reacciones: %d de la biblioteca, %d a buscar en Giphy", used_library, len(scenes) - used_library)
+
+        output_dir.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "mode": "reactions",
+            "provider": self.provider.name,
+            "model": self.provider.model,
+            "used_script": bool(script_text and script_text.strip()),
+            "scenes": [s.to_dict() for s in scenes],
+        }
+        (output_dir / SCENES_FILENAME).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        return scenes

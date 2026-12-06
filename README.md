@@ -28,6 +28,29 @@ notepad .env   # pega tu GROQ_API_KEY (y GEMINI_API_KEY / PEXELS_API_KEY si las 
 
 **GPU (opcional):** si hay CUDA disponible, faster-whisper la usa sola (`float16`). Si no, usa la CPU con `int8`.
 
+## Modo reacciones (por defecto)
+
+Pone un **GIF de reacción cada 3–5 palabras**, al estilo de los comentarios de Instagram, dentro de un **cuadro 1:1 centrado** en la secuencia vertical 1080×1920.
+
+1. Whisper da el tiempo exacto de cada palabra. La narración se parte en fragmentos de 3–5 palabras, cortando en la puntuación.
+2. El LLM recibe esos fragmentos y el catálogo de tu **biblioteca local**. Para cada fragmento elige un GIF de la biblioteca o, si ninguno encaja, propone una búsqueda para **Giphy**.
+3. Lo que se descarga de Giphy **se guarda en la biblioteca** con sus etiquetas. Así crece sola y las búsquedas repetidas no gastan cuota (la clave gratuita de Giphy permite 100 búsquedas por hora).
+4. En `timeline.xml`, cada clip usa solo el trozo de GIF que dura su fragmento. Se recorta al centro en formato cuadrado (efecto *Recortar*) y se escala al tamaño del cuadro.
+
+### Biblioteca local
+- **Configuración:** define la carpeta en `.env` con `GIF_LIBRARY_DIR=C:/ruta/a/tu/carpeta` (o usa `--library`). Acepta `.gif`, `.mp4`, `.webm`, `.mov`, `.png`, `.jpg` y `.webp`.
+- **Etiquetado automático:** los archivos nuevos se describen con **Gemini** a partir de un fotograma (personaje, emoción y etiquetas en inglés) y se guardan en `library.json`, dentro de esa misma carpeta. **El nombre del archivo da igual**: basta con soltar GIFs en la carpeta. Sin `GEMINI_API_KEY`, se usa el nombre del archivo como etiqueta.
+- **Creadores favoritos de Giphy:** pon `GIPHY_PRIORITY_USERS=graggletwo,rgull1t` en `.env`. Todos sus GIFs se descargan a la biblioteca y una vez al día se comprueba si hay nuevos. Se marcan como **FAVORITO**, y tanto la IA como la búsqueda local los eligen antes que el resto. En las búsquedas normales de Giphy, sus GIFs también salen primero. Solo funciona con perfiles públicos y verificados; si la API no devuelve nada, descarga sus GIFs a mano a la carpeta.
+- **Tu humor:**
+  - Gemini mira 3 fotogramas de cada GIF (inicio, mitad y final) y escribe en español en qué situación funciona como chiste.
+  - En la carpeta de la biblioteca se crean dos archivos que puedes editar:
+    - `estilo.txt`: describe con tus palabras tu tipo de humor, por ejemplo «irónico y absurdo, nada de GIFs de oficina genéricos».
+    - `notas.txt`: una línea por GIF, con el formato `archivo.mp4 = cuándo lo usarías`.
+  - La IA lee los dos archivos antes de elegir, y tus notas pesan más que la descripción automática.
+- **Un poco de azar:** cada 5.º GIF tiene un 50 % de probabilidad de ser uno al azar de la biblioteca. Se ajusta con `GIF_RANDOM_EVERY` y `GIF_RANDOM_CHANCE` (`0` lo desactiva).
+- **Tamaño del cuadro:** `GIF_SQUARE_SIZE` en `.env` (por defecto `1080`, el ancho completo). Los GIFs de Giphy miden unos 300–480 px; con un cuadro más pequeño, por ejemplo `720`, se ven más nítidos.
+- **Modo anterior:** para volver a las escenas de 1,5–6 s con memes, imágenes y vídeo stock a pantalla completa, usa `--mode classic`.
+
 ## Proveedores de IA (`--provider`)
 
 | Opción | Motor | Coste | Calidad | Requisitos |

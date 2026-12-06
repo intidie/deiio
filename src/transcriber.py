@@ -149,3 +149,15 @@ def load_transcript(path: Path) -> list[Segment]:
     data = json.loads(path.read_text(encoding="utf-8"))
     items = data["segments"] if isinstance(data, dict) else data
     return [Segment.from_dict(item) for item in items]
+
+
+def load_words(path: Path) -> list[dict[str, Any]]:
+    """Palabras con tiempos (``word``, ``start``, ``end``) de un ``transcript.json``."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    words: list[dict[str, Any]] = []
+    for segment in data.get("segments", []) if isinstance(data, dict) else []:
+        for w in segment.get("words") or []:
+            text = str(w.get("word", "")).strip()
+            if text and float(w.get("end", 0)) > float(w.get("start", 0)):
+                words.append({"word": text, "start": float(w["start"]), "end": float(w["end"])})
+    return words

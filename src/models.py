@@ -51,6 +51,8 @@ class Scene:
     visual_type: VisualType
     search_query: str
     animation: Animation
+    #: Archivo de la biblioteca local elegido por el LLM (vacío = buscar en las fuentes).
+    asset_hint: str = ""
 
     @property
     def duration(self) -> float:
@@ -71,6 +73,7 @@ class Scene:
             visual_type=visual if visual in VISUAL_TYPES else "image",  # type: ignore[arg-type]
             search_query=str(data.get("search_query", "")).strip(),
             animation=anim if anim in ANIMATIONS else "static",  # type: ignore[arg-type]
+            asset_hint=str(data.get("asset_hint") or data.get("library_file") or "").strip(),
         )
 
 

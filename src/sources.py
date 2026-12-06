@@ -453,25 +453,41 @@ class GiphySource(MediaSource):
             "rating": os.environ.get("GIPHY_RATING", "pg-13"),
             "lang": "en",
         })
+        items = list((data or {}).get("data") or [])
+        # Los GIFs de los usuarios favoritos (GIPHY_PRIORITY_USERS) van primero.
+        favorites = giphy_priority_users()
+        items.sort(key=lambda it: str(it.get("username", "")).lower() not in favorites)
         candidates: list[Candidate] = []
-        for item in (data or {}).get("data") or []:
-            images = item.get("images") or {}
-            # MP4 de más calidad primero ('hd' solo existe si el original lo permite).
-            for key in ("hd", "original", "original_mp4", "fixed_height", "downsized_small"):
-                rendition = images.get(key) or {}
-                mp4 = rendition.get("mp4")
-                if mp4:
-                    candidates.append(Candidate(
-                        url=str(mp4),
-                        media_kind="video",
-                        provider=self.name,
-                        width=to_int(rendition.get("width")),
-                        height=to_int(rendition.get("height")),
-                        page_url=str(item.get("url", "") or ""),
-                        title=str(item.get("title", "") or ""),
-                    ))
-                    break
+        for item in items:
+            rendition = giphy_best_mp4(item)
+            if rendition is not None:
+                candidates.append(Candidate(
+                    url=rendition["mp4"],
+                    media_kind="video",
+                    provider=self.name,
+                    width=to_int(rendition.get("width")),
+                    height=to_int(rendition.get("height")),
+                    page_url=str(item.get("url", "") or ""),
+                    title=str(item.get("title", "") or ""),
+                    extra={"username": str(item.get("username", "") or "")},
+                ))
         return candidates
+
+
+def giphy_priority_users() -> list[str]:
+    """Usuarios de GIPHY cuyos GIFs se priorizan (``GIPHY_PRIORITY_USERS``, separados por comas)."""
+    raw = os.environ.get("GIPHY_PRIORITY_USERS", "")
+    return [u.strip().lstrip("@").lower() for u in raw.split(",") if u.strip().lstrip("@")]
+
+
+def giphy_best_mp4(item: dict[str, Any]) -> dict[str, Any] | None:
+    """Rendición MP4 de más calidad de un resultado de GIPHY ('hd' solo existe si el original lo permite)."""
+    images = item.get("images") or {}
+    for key in ("hd", "original", "original_mp4", "fixed_height", "downsized_small"):
+        rendition = images.get(key) or {}
+        if rendition.get("mp4"):
+            return {**rendition, "mp4": str(rendition["mp4"])}
+    return None
 
 
 class KlipySource(MediaSource):

@@ -17,12 +17,17 @@ import io
 import json
 import logging
 import os
+import shutil
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import requests
 from PIL import Image
 
 from .models import Asset, Scene
+
+if TYPE_CHECKING:
+    from .library import GifLibrary
 from .sources import (
     SOURCE_CLASSES,
     Candidate,
@@ -116,8 +121,13 @@ class AssetFetcher:
         min_height: int = 600,
         timeout: float = 20.0,
         max_candidates: int = 12,
+        library: "GifLibrary | None" = None,
     ) -> None:
         self._load_dotenv()
+        self.library = library
+        self._search_cache: dict[tuple[str, str, str], list[Candidate]] = {}
+        self._used_urls: set[str] = set()
+        self._recent_library: list[str] = []
         self.assets_dir = Path(assets_dir)
         self.assets_dir.mkdir(parents=True, exist_ok=True)
         self.min_width = min_width
@@ -203,13 +213,18 @@ class AssetFetcher:
             logger.warning("Escena %s sin search_query; se omite", scene.id)
             return None
 
+        if self.library is not None:
+            asset = self._from_library(scene, index, query)
+            if asset is not None:
+                return asset
+
         for name in resolve_chain(scene.visual_type):
             source = self._source(name)
             if not source.available or name in self._failed_sources:
                 continue
             for attempt_query in self._query_variants(query):
                 try:
-                    candidates = source.search(attempt_query, scene.visual_type)
+                    candidates = self._cached_search(source, attempt_query, scene.visual_type)
                 except requests.HTTPError as exc:
                     status = exc.response.status_code if exc.response is not None else None
                     if status in (401, 403):
@@ -227,6 +242,46 @@ class AssetFetcher:
                     return asset
                 logger.debug("%s: ningún candidato válido para %r", name, attempt_query)
         return None
+
+    # ------------------------------------------------------------ biblioteca
+    def _from_library(self, scene: Scene, index: int, query: str) -> Asset | None:
+        """Copia a assets/ el GIF de la biblioteca elegido por el LLM o el que mejor coincide."""
+        assert self.library is not None
+        recent = self._recent_library[-2:]  # evita el mismo GIF en escenas seguidas
+        options: list[Path] = []
+        hinted = self.library.path_of(scene.asset_hint) if scene.asset_hint else None
+        if hinted is not None and hinted.name not in recent:
+            options.append(hinted)
+        options += self.library.search(query, exclude=recent + [p.name for p in options], limit=3)
+        for path in options:
+            try:
+                final = self._final_path(index, path.suffix.lower())
+                shutil.copy2(path, final)
+            except OSError as exc:
+                logger.debug("No se pudo copiar %s: %s", path, exc)
+                continue
+            is_video = path.suffix.lower() in (".gif", ".mp4", ".webm", ".mov", ".m4v")
+            if is_video:
+                width, height, duration = probe_video(final)
+            else:
+                with Image.open(final) as img:
+                    (width, height), duration = img.size, None
+            self._recent_library.append(path.name)
+            extra = {"provider": "biblioteca", "query": query, "library_file": path.name}
+            if duration:
+                extra["duration_sec"] = round(duration, 3)
+            return Asset(
+                scene=scene, path=final, media_kind="video" if is_video else "image",
+                width=width, height=height, source_url=str(path), extra=extra,
+            )
+        return None
+
+    def _cached_search(self, source: MediaSource, query: str, visual_type: str) -> list[Candidate]:
+        """Una búsqueda por consulta y ejecución; las repeticiones rotan a resultados no usados."""
+        key = (source.name, query.lower(), visual_type)
+        if key not in self._search_cache:
+            self._search_cache[key] = source.search(query, visual_type)
+        return [c for c in self._search_cache[key] if c.url not in self._used_urls]
 
     # ------------------------------------------------------------ descarga
     @staticmethod
@@ -263,6 +318,12 @@ class AssetFetcher:
             }
             if duration:
                 extra["duration_sec"] = round(duration, 3)
+            self._used_urls.add(candidate.url)
+            if self.library is not None and candidate.provider in ("giphy", "klipy"):
+                # https://giphy.com/gifs/<slug>-<id> o https://giphy.com/gifs/<id>
+                last_segment = candidate.page_url.rstrip("/").rsplit("/", 1)[-1] if candidate.page_url else ""
+                item_id = last_segment.rsplit("-", 1)[-1]
+                self.library.add_downloaded(path, query, candidate.provider, candidate.title, item_id)
             return Asset(
                 scene=scene,
                 path=path,

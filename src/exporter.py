@@ -18,6 +18,7 @@ el B-roll ya situado en V2.
 from __future__ import annotations
 
 import logging
+import os
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from urllib.parse import quote
@@ -34,6 +35,18 @@ __all__ = ["export_timeline", "sec_to_frames", "path_to_pathurl"]
 
 ZOOM_FACTOR = 1.15
 PAN_OFFSET = 0.08
+def _square_size() -> int:
+    """Lado del cuadro 1:1 (``GIF_SQUARE_SIZE`` en .env; 1080 = ancho completo)."""
+    try:
+        value = int(os.environ.get("GIF_SQUARE_SIZE", "1080"))
+    except ValueError:
+        value = 1080
+    return min(max(value, 200), SEQ_WIDTH)
+
+
+#: Lado del cuadro 1:1 del diseño "square" (centrado en la secuencia vertical).
+SQUARE_SIZE = _square_size()
+LAYOUTS = ("cover", "square")
 
 
 # ---------------------------------------------------------------------------
@@ -106,6 +119,35 @@ def _base_scale(width: int | None, height: int | None, fit: bool = False) -> flo
 # ---------------------------------------------------------------------------
 # Filtro Basic Motion
 # ---------------------------------------------------------------------------
+
+def square_crop(width: int | None, height: int | None) -> tuple[float, float, float, float]:
+    """Recorte (izq, der, arriba, abajo) en % del original para dejarlo cuadrado y centrado."""
+    if not width or not height or width == height:
+        return (0.0, 0.0, 0.0, 0.0)
+    if width > height:
+        side = (width - height) / 2 / width * 100.0
+        return (side, side, 0.0, 0.0)
+    side = (height - width) / 2 / height * 100.0
+    return (0.0, 0.0, side, side)
+
+
+def _crop_filter(parent: ET.Element, crop: tuple[float, float, float, float]) -> None:
+    """Efecto "Crop" de FCP7 (Premiere lo importa como Recortar), valores en %."""
+    filt = _sub(parent, "filter")
+    effect = _sub(filt, "effect")
+    _sub(effect, "name", "Crop")
+    _sub(effect, "effectid", "crop")
+    _sub(effect, "effectcategory", "motion")
+    _sub(effect, "effecttype", "motion")
+    _sub(effect, "mediatype", "video")
+    for name, value in zip(("left", "right", "top", "bottom"), crop):
+        param = _sub(effect, "parameter")
+        _sub(param, "parameterid", name)
+        _sub(param, "name", name)
+        _sub(param, "valuemin", 0)
+        _sub(param, "valuemax", 100)
+        _sub(param, "value", _fmt(value))
+
 
 def _keyframe(parent: ET.Element, when: int, value: float | tuple[float, float]) -> None:
     kf = _sub(parent, "keyframe")
@@ -231,6 +273,7 @@ def _clipitem(
     end: int,
     file_ids: dict[str, str],
     animate: bool = True,
+    layout: str = "cover",
 ) -> None:
     length = end - start
     path = Path(asset.path)
@@ -271,8 +314,15 @@ def _clipitem(
     _sub(source, "trackindex", 1)
 
     animation = asset.scene.animation if animate else "static"
-    fit = asset.scene.visual_type == "meme"
-    _motion_filter(clip, animation, _base_scale(asset.width, asset.height, fit=fit), length)
+    if layout == "square":
+        # Cuadro 1:1 de SQUARE_SIZE centrado: el lado corto ocupa 1080 px y el
+        # sobrante se recorta a partes iguales (sin deformar).
+        short_side = min(asset.width or SQUARE_SIZE, asset.height or SQUARE_SIZE)
+        _motion_filter(clip, animation, SQUARE_SIZE / short_side * 100.0, length)
+        _crop_filter(clip, square_crop(asset.width, asset.height))
+    else:
+        fit = asset.scene.visual_type == "meme"
+        _motion_filter(clip, animation, _base_scale(asset.width, asset.height, fit=fit), length)
 
 
 def _audio_track(audio: ET.Element, audio_path: Path, duration: int) -> None:
@@ -308,6 +358,7 @@ def _build_tree(
     sequence_name: str,
     audio_path: Path | None,
     total_frames: int,
+    layout: str = "cover",
 ) -> ET.Element:
     root = ET.Element("xmeml", {"version": "4"})
     seq = ET.SubElement(root, "sequence", {"id": "sequence-1"})
@@ -337,7 +388,7 @@ def _build_tree(
         animate = len(pieces) == 1
         for piece_start, piece_end in pieces:
             index += 1
-            _clipitem(v2, index, asset, piece_start, piece_end, file_ids, animate=animate)
+            _clipitem(v2, index, asset, piece_start, piece_end, file_ids, animate=animate, layout=layout)
     _sub(v2, "enabled", "TRUE")
     _sub(v2, "locked", "FALSE")
 
@@ -361,6 +412,7 @@ def export_timeline(
     sequence_name: str = "auto-broll",
     audio_path: Path | None = None,
     total_duration_sec: float | None = None,
+    layout: str = "cover",
 ) -> Path:
     """Escribe un XMEML v4 (FCP7 XML) importable en Premiere Pro.
 
@@ -381,7 +433,9 @@ def export_timeline(
         if not audio_path.is_file():
             logger.warning("Archivo de audio no encontrado (se incluye igualmente): %s", audio_path)
 
-    root = _build_tree(placements, sequence_name, audio_path, total_frames)
+    if layout not in LAYOUTS:
+        raise ValueError(f"layout desconocido: {layout!r} (usa {', '.join(LAYOUTS)})")
+    root = _build_tree(placements, sequence_name, audio_path, total_frames, layout=layout)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(_serialize(root), encoding="utf-8")
     logger.info(

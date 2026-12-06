@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -53,6 +54,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Modelo de faster-whisper (tiny, base, small, medium, large-v3...). Por defecto: base.",
     )
     parser.add_argument(
+        "--mode",
+        choices=("reactions", "classic"),
+        default="reactions",
+        help=(
+            "reactions (por defecto) = un GIF de reacción cada 3-5 palabras, biblioteca local "
+            "primero y Giphy después; classic = escenas de 1.5-6 s con memes, imágenes y vídeo stock."
+        ),
+    )
+    parser.add_argument(
+        "--library",
+        type=Path,
+        default=None,
+        help="Carpeta de la biblioteca de GIFs (por defecto GIF_LIBRARY_DIR de .env).",
+    )
+    parser.add_argument(
+        "--layout",
+        choices=("square", "cover"),
+        default=None,
+        help="square = cuadro 1:1 de 1080 centrado; cover = pantalla completa. "
+             "Por defecto: square en modo reactions, cover en classic.",
+    )
+    parser.add_argument(
         "--reuse",
         action="store_true",
         help="Reutiliza transcript.json / scenes.json existentes en la carpeta de salida.",
@@ -89,6 +112,16 @@ def read_script(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="replace").strip()
 
 
+def _scenes_mode(path: Path) -> str:
+    """Modo con el que se generó un scenes.json ("classic" si es antiguo)."""
+    try:
+        import json
+
+        return str(json.loads(path.read_text(encoding="utf-8")).get("mode") or "classic")
+    except (OSError, ValueError, AttributeError):
+        return "classic"
+
+
 def run(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     logging.basicConfig(
@@ -111,10 +144,27 @@ def run(argv: list[str] | None = None) -> int:
     logger.info("Salida:  %s", output)
 
     # Imports diferidos: --help funciona aunque falten dependencias pesadas.
-    from src.analyzer import SceneAnalyzer, get_provider, load_scenes
+    from src.analyzer import ReactionAnalyzer, SceneAnalyzer, get_provider, load_scenes
     from src.exporter import export_timeline
     from src.fetcher import AssetFetcher
-    from src.transcriber import load_transcript, transcribe
+    from src.library import GifLibrary
+    from src.transcriber import load_transcript, load_words, transcribe
+
+    reactions = args.mode == "reactions"
+    layout = args.layout or ("square" if reactions else "cover")
+    logger.info("Modo:    %s (encuadre %s)", args.mode, layout)
+
+    # Biblioteca local (se sincroniza y etiqueta lo nuevo con Gemini).
+    library = GifLibrary.from_env(args.library.expanduser().resolve() if args.library else None)
+    if library is not None:
+        from src.sources import giphy_priority_users
+
+        users = giphy_priority_users()
+        if users and os.environ.get("GIPHY_API_KEY"):
+            library.sync_giphy_users(users, os.environ["GIPHY_API_KEY"])
+        library.refresh()
+    elif reactions:
+        logger.warning("Sin biblioteca (define GIF_LIBRARY_DIR en .env o usa --library): todo saldrá de Giphy")
 
     # 1) Transcripción
     transcript_json = output / "transcript.json"
@@ -131,14 +181,28 @@ def run(argv: list[str] | None = None) -> int:
 
     # 2) Análisis con LLM
     scenes_json = output / "scenes.json"
-    if args.reuse and scenes_json.is_file():
+    if args.reuse and scenes_json.is_file() and _scenes_mode(scenes_json) == args.mode:
         logger.info("[2/4] Reutilizando %s", scenes_json.name)
         scenes = load_scenes(scenes_json)
     else:
         script_text = read_script(script_path) if script_path else None
         provider = get_provider(args.provider)
         logger.info("[2/4] Generando escenas con %s (%s)...", args.provider, provider.model)
-        scenes = SceneAnalyzer(provider).analyze(segments, output, script_text=script_text)
+        if reactions:
+            words = load_words(transcript_json)
+            if not words:
+                logger.error("transcript.json no tiene tiempos por palabra; vuelve a transcribir sin --reuse.")
+                return 1
+            scenes = ReactionAnalyzer(provider).analyze(
+                words,
+                output,
+                script_text=script_text,
+                library_catalog=library.catalog() if library else None,
+                library_files=set(library.entries) if library else None,
+                style_notes=library.style_notes() if library else "",
+            )
+        else:
+            scenes = SceneAnalyzer(provider).analyze(segments, output, script_text=script_text)
     if not scenes:
         logger.error("El LLM no generó escenas válidas.")
         return 1
@@ -151,7 +215,7 @@ def run(argv: list[str] | None = None) -> int:
     # para que no queden archivos huérfanos con otra numeración.
     for old in assets_dir.glob("broll_*.*"):
         old.unlink(missing_ok=True)
-    assets = AssetFetcher(assets_dir).fetch_all(scenes)
+    assets = AssetFetcher(assets_dir, library=library).fetch_all(scenes)
     logger.info("      %d/%d recursos descargados", len(assets), len(scenes))
     if not assets:
         logger.error("No se pudo descargar ningún recurso; no se genera timeline.xml.")
@@ -165,6 +229,7 @@ def run(argv: list[str] | None = None) -> int:
         sequence_name=f"auto-broll_{audio.stem}",
         audio_path=audio,
         total_duration_sec=segments[-1].end_sec,
+        layout=layout,
     )
     logger.info("Listo: %s", timeline)
     return 0
