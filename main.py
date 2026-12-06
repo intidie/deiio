@@ -218,7 +218,7 @@ def run(argv: list[str] | None = None) -> int:
     fetcher = AssetFetcher(assets_dir, library=library)
     if reactions:
         # Las imágenes y GIFs sin movimiento duran menos: su fragmento se reparte entre varios.
-        fetcher.static_max_sec = float(os.environ.get("GIF_STATIC_MAX_SEC", "0.5") or 0.5)
+        fetcher.static_max_sec = float(os.environ.get("GIF_STATIC_MAX_SEC", "2.0") or 2.0)
     assets = fetcher.fetch_all(scenes)
     logger.info("      %d clips para %d fragmentos (las imágenes fijas se reparten con otros GIFs)", len(assets), len(scenes))
     if not assets:

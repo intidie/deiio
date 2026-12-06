@@ -446,17 +446,28 @@ class GiphySource(MediaSource):
     URL = "https://api.giphy.com/v1/gifs/search"
 
     def search(self, query: str, visual_type: str) -> list[Candidate]:
-        data = self._get_json(self.URL, params={
-            "api_key": self.api_key,
-            "q": strip_meme_words(query)[:50],
-            "limit": min(self.max_results, 50),
-            "rating": os.environ.get("GIPHY_RATING", "pg-13"),
-            "lang": "en",
-        })
-        items = list((data or {}).get("data") or [])
-        # Los GIFs de los usuarios favoritos (GIPHY_PRIORITY_USERS) van primero.
         favorites = giphy_priority_users()
-        items.sort(key=lambda it: str(it.get("username", "")).lower() not in favorites)
+        if favorites and giphy_only_favorites():
+            # Nada genérico: solo GIFs de los creadores favoritos ("@usuario consulta").
+            items = []
+            for user in favorites:
+                data = self._get_json(self.URL, params={
+                    "api_key": self.api_key, "q": f"@{user} {strip_meme_words(query)}"[:50],
+                    "limit": 10, "rating": os.environ.get("GIPHY_RATING", "pg-13"),
+                })
+                items += [it for it in (data or {}).get("data") or []
+                          if str(it.get("username", "")).lower() == user]
+        else:
+            data = self._get_json(self.URL, params={
+                "api_key": self.api_key,
+                "q": strip_meme_words(query)[:50],
+                "limit": min(self.max_results, 50),
+                "rating": os.environ.get("GIPHY_RATING", "pg-13"),
+                "lang": "en",
+            })
+            items = list((data or {}).get("data") or [])
+            # Los GIFs de los usuarios favoritos (GIPHY_PRIORITY_USERS) van primero.
+            items.sort(key=lambda it: str(it.get("username", "")).lower() not in favorites)
         candidates: list[Candidate] = []
         for item in items:
             rendition = giphy_best_mp4(item)
@@ -478,6 +489,11 @@ def giphy_priority_users() -> list[str]:
     """Usuarios de GIPHY cuyos GIFs se priorizan (``GIPHY_PRIORITY_USERS``, separados por comas)."""
     raw = os.environ.get("GIPHY_PRIORITY_USERS", "")
     return [u.strip().lstrip("@").lower() for u in raw.split(",") if u.strip().lstrip("@")]
+
+
+def giphy_only_favorites() -> bool:
+    """``GIPHY_ONLY_FAVORITES`` (por defecto sí): con usuarios favoritos, nada de GIFs genéricos."""
+    return os.environ.get("GIPHY_ONLY_FAVORITES", "1").strip().lower() not in ("0", "false", "no")
 
 
 def giphy_best_mp4(item: dict[str, Any]) -> dict[str, Any] | None:

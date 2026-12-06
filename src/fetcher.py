@@ -158,6 +158,12 @@ class AssetFetcher:
         self._recent_library: list[str] = []
         #: Si > 0, un recurso sin movimiento que dure más se reparte con otros GIFs.
         self.static_max_sec: float = 0.0
+        self._library_uses: dict[str, int] = {}
+        #: Con Giphy limitado a los favoritos, la biblioteca no puede fallar: siempre devuelve algo.
+        from .sources import giphy_only_favorites, giphy_priority_users
+
+        self.library_last_resort = bool(library is not None and giphy_priority_users() and giphy_only_favorites())
+        self._favorite_users = set(giphy_priority_users())
         self.assets_dir = Path(assets_dir)
         self.assets_dir.mkdir(parents=True, exist_ok=True)
         self.min_width = min_width
@@ -305,6 +311,11 @@ class AssetFetcher:
         if hinted is not None and hinted.name not in recent:
             options.append(hinted)
         options += self.library.search(query, exclude=recent + [p.name for p in options], limit=3)
+        if self.library_last_resort:
+            # Sin GIFs genéricos: el más parecido aunque coincida poco y, si nada coincide,
+            # el favorito menos usado. Así nunca se recurre a Giphy genérico.
+            options += self.library.search(query, exclude=recent + [p.name for p in options], limit=3, min_score=0.0)
+            options += self._least_used_favorites(exclude=recent + [p.name for p in options])
         for path in options:
             try:
                 final = self._final_path(index, path.suffix.lower())
@@ -319,6 +330,7 @@ class AssetFetcher:
                 with Image.open(final) as img:
                     (width, height), duration = img.size, None
             self._recent_library.append(path.name)
+            self._library_uses[path.name] = self._library_uses.get(path.name, 0) + 1
             extra = {"provider": "biblioteca", "query": query, "library_file": path.name}
             if duration:
                 extra["duration_sec"] = round(duration, 3)
@@ -327,6 +339,13 @@ class AssetFetcher:
                 width=width, height=height, source_url=str(path), extra=extra,
             )
         return None
+
+    def _least_used_favorites(self, exclude: list[str]) -> list[Path]:
+        assert self.library is not None
+        pool = [e for e in self.library.entries.values() if e.file not in exclude]
+        favorites = [e for e in pool if e.favorite] or pool
+        favorites.sort(key=lambda e: (self._library_uses.get(e.file, 0), e.file))
+        return [self.library.folder / e.file for e in favorites[:2]]
 
     def _cached_search(self, source: MediaSource, query: str, visual_type: str) -> list[Candidate]:
         """Una búsqueda por consulta y ejecución; las repeticiones rotan a resultados no usados."""
@@ -371,7 +390,8 @@ class AssetFetcher:
             if duration:
                 extra["duration_sec"] = round(duration, 3)
             self._used_urls.add(candidate.url)
-            if self.library is not None and candidate.provider in ("giphy", "klipy"):
+            favorite_user = str(candidate.extra.get("username", "")).lower() in self._favorite_users
+            if self.library is not None and candidate.provider == "giphy" and favorite_user:
                 # https://giphy.com/gifs/<slug>-<id> o https://giphy.com/gifs/<id>
                 last_segment = candidate.page_url.rstrip("/").rsplit("/", 1)[-1] if candidate.page_url else ""
                 item_id = last_segment.rsplit("-", 1)[-1]

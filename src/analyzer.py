@@ -736,11 +736,11 @@ REACTIONS_MIN_SEC = 0.45
 REACTIONS_BATCH = 60
 _BREAK_PUNCT = (".", ",", ";", ":", "?", "!", "…")
 
-REACTIONS_SYSTEM_PROMPT = """Eres un editor de reels de humor en español. Pones GIFs de reacción graciosos, del estilo de los que la gente usa en los comentarios de Instagram, encima de la narración. Cada GIF dura solo 2-3 palabras: cambian muy rápido.
+REACTIONS_SYSTEM_PROMPT = """Eres un editor de reels de humor en español. Pones GIFs de reacción graciosos, del estilo de los que la gente usa en los comentarios de Instagram, encima de la narración. Cada GIF acompaña UNA frase o idea de la narración: cambia cuando cambia lo que se dice.
 
 Recibirás:
 - BIBLIOTECA: GIFs locales disponibles, uno por línea: "#<número> :: <título> | <emoción> | <etiquetas> | usar: ...". Los que terminan en "| FAVORITO" son de los creadores preferidos del usuario.
-- FRAGMENTOS: la narración partida en trozos de 2-3 palabras, con "id" y "text".
+- FRAGMENTOS: la narración partida en frases o ideas, con "id" y "text".
 - A veces, ESTILO DEL USUARIO: cómo es su humor. Síguelo por encima de todo; las "NOTA DEL USUARIO" de la biblioteca también mandan sobre la descripción automática.
 
 Cada GIF de la biblioteca trae "usar:", que dice en qué situación funciona como chiste. Úsalo: busca el subtexto, la ironía o la exageración de cada fragmento, no la palabra literal. Evita lo genérico y lo obvio (no pongas "dinero" cada vez que se dice dinero); mejor una reacción inesperada que encaje con el tono.
@@ -748,8 +748,10 @@ Cada GIF de la biblioteca trae "usar:", que dice en qué situación funciona com
 Para CADA fragmento devuelve un GIF:
 - Prioriza los GIFs FAVORITO: si uno encaja razonablemente, elígelo antes que cualquier otro.
 - Después, prioriza el resto de la BIBLIOTECA: si un GIF encaja con lo que se dice o con la emoción del momento, pon su número en "library_file" (ej.: "#12").
-- Si ninguno encaja bien, deja "library_file" vacío y pon en "search_query" una búsqueda EN INGLÉS para GIPHY, de 1 a 4 palabras, como la escribiría alguien buscando un GIF de reacción (ej.: "facepalm", "mind blown", "slow clap", "this is fine", "crying laughing", "money flying").
-- Rellena SIEMPRE "search_query", aunque elijas un archivo de la biblioteca (sirve de respaldo).
+- Elige SIEMPRE un GIF de la BIBLIOTECA: no hay GIFs genéricos de respaldo. Si ninguno encaja perfecto, el que mejor transmita la emoción o el subtexto de la frase.
+- En "search_query" pon una búsqueda EN INGLÉS, de 1 a 4 palabras, como la escribiría alguien buscando un GIF de reacción (ej.: "facepalm", "mind blown", "slow clap", "this is fine", "crying laughing", "money flying").
+- Rellena SIEMPRE "search_query" (describe la reacción; sirve para buscar otro GIF parecido en la biblioteca si hace falta).
+- Lee la frase en el contexto del guion completo: el GIF debe reaccionar a lo que significa (la queja, la exageración, el giro, la promesa), no a una palabra suelta.
 - Busca el humor y la reacción emocional, no ilustrar literalmente cada palabra.
 - No repitas el mismo GIF en fragmentos seguidos y varía a lo largo del video; un mismo GIF puede volver a salir más adelante si encaja muy bien.
 
@@ -809,6 +811,54 @@ def group_words(
         else:
             merged.append(group)
     return merged
+
+
+PHRASE_MIN_SEC = 0.9
+PHRASE_MAX_SEC = 4.0
+PHRASE_MAX_WORDS = 12
+
+
+def group_phrases(
+    words: list[dict[str, Any]],
+    min_sec: float = PHRASE_MIN_SEC,
+    max_sec: float = PHRASE_MAX_SEC,
+    max_words: int = PHRASE_MAX_WORDS,
+) -> list[list[dict[str, Any]]]:
+    """Agrupa palabras por FRASE: corta en la puntuación (. , ; : ? ! …) del guion.
+
+    Una frase corta (< ``min_sec``) se une a la siguiente idea; una muy larga se
+    parte al llegar a ``max_sec`` o ``max_words`` para que el GIF no se eternice.
+    """
+    groups: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    for word in words:
+        if current and (
+            word["end"] - current[0]["start"] > max_sec or len(current) >= max_words
+        ):
+            groups.append(current)
+            current = []
+        current.append(word)
+        duration = current[-1]["end"] - current[0]["start"]
+        if str(word["word"]).endswith(_BREAK_PUNCT) and duration >= min_sec and len(current) >= 2:
+            groups.append(current)
+            current = []
+    if current:
+        groups.append(current)
+    merged: list[list[dict[str, Any]]] = []
+    for group in groups:
+        too_short = group[-1]["end"] - group[0]["start"] < min_sec
+        if merged and too_short and group[-1]["end"] - merged[-1][0]["start"] <= max_sec + 1.0:
+            merged[-1] = merged[-1] + group
+        else:
+            merged.append(group)
+    return merged
+
+
+def segment_words(words: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """``GIF_SEGMENTATION=phrase`` (por defecto): un GIF por frase; ``words``: cada 2-3 palabras."""
+    if os.environ.get("GIF_SEGMENTATION", "phrase").strip().lower() == "words":
+        return group_words(words)
+    return group_phrases(words)
 
 
 def groups_to_timings(groups: list[list[dict[str, Any]]]) -> list[tuple[float, float, str]]:
@@ -880,7 +930,7 @@ def _shortlist(catalog: list[tuple[str, str, bool]], batch_text: str, budget: in
 
 
 class ReactionAnalyzer:
-    """Asigna un GIF de reacción (biblioteca local o búsqueda en Giphy) a cada 2-3 palabras."""
+    """Asigna un GIF de reacción (biblioteca local o búsqueda en Giphy) a cada frase de la narración."""
 
     def __init__(self, provider: LLMProvider) -> None:
         self.provider = provider
@@ -894,7 +944,7 @@ class ReactionAnalyzer:
         library_files: set[str] | None = None,
         style_notes: str = "",
     ) -> list[Scene]:
-        timings = groups_to_timings(group_words(words))
+        timings = groups_to_timings(segment_words(words))
         # Catálogo con números cortos (#1, #2...) en vez de nombres de archivo: ahorra tokens.
         catalog: list[tuple[str, str, bool]] = []
         for line in library_catalog or []:
@@ -903,8 +953,8 @@ class ReactionAnalyzer:
         real_names = {f.lower(): f for f in (library_files or set())}
         by_number = {f"#{i + 1}": file for i, (file, _, _) in enumerate(catalog)}
         logger.info(
-            "Modo reacciones: %d fragmentos de %d-%d palabras; biblioteca con %d GIFs",
-            len(timings), REACTIONS_MIN_WORDS, REACTIONS_MAX_WORDS, len(catalog),
+            "Modo reacciones: %d fragmentos (%s); biblioteca con %d GIFs",
+            len(timings), os.environ.get("GIF_SEGMENTATION", "phrase"), len(catalog),
         )
 
         budget = _env_int("LLM_INPUT_TOKENS", INPUT_TOKEN_BUDGET.get(self.provider.name, DEFAULT_TOKEN_BUDGET))

@@ -30,17 +30,19 @@ notepad .env   # pega tu GROQ_API_KEY (y GEMINI_API_KEY / PEXELS_API_KEY si las 
 
 ## Modo reacciones (por defecto)
 
-Pone un **GIF de reacción cada 2–3 palabras**, al estilo de los comentarios de Instagram, **centrado y con su proporción original** (sin recortes) en la secuencia vertical 1080×1920.
+Pone un **GIF de reacción por cada frase** del guion, al estilo de los comentarios de Instagram, **centrado y con su proporción original** (sin recortes) en la secuencia vertical 1080×1920.
 
-1. Whisper da el tiempo exacto de cada palabra. La narración se parte en fragmentos de 2–3 palabras, cortando en la puntuación (`GIF_WORDS_MIN` / `GIF_WORDS_MAX`).
+1. Whisper da el tiempo exacto de cada palabra. La narración se parte **por frases**, en la puntuación, con un mínimo de 0,9 s y un máximo de 4 s. Para el ritmo antiguo de 2–3 palabras: `GIF_SEGMENTATION=words`.
 2. El LLM recibe esos fragmentos y el catálogo de tu **biblioteca local**. Para cada fragmento elige un GIF de la biblioteca o, si ninguno encaja, propone una búsqueda para **Giphy**.
 3. Lo que se descarga de Giphy **se guarda en la biblioteca** con sus etiquetas. Así crece sola y las búsquedas repetidas no gastan cuota (la clave gratuita de Giphy permite 100 búsquedas por hora).
 4. En `timeline.xml`, cada GIF se coloca centrado con su proporción original, lo más grande que quepa en 1080 de ancho (`GIF_MAX_WIDTH` / `GIF_MAX_HEIGHT`). Con `--layout square` se recorta a un cuadro 1:1 como antes.
-5. **Imágenes fijas más rápidas:** si el recurso no se mueve (una imagen o un GIF sin animación), solo dura `GIF_STATIC_MAX_SEC` (0,5 s) y el resto de su fragmento pasa a otro GIF.
+5. **Zoom y transiciones:** todo el tiempo, cada GIF hace zoom (alternando acercar y alejar), se desplaza lentamente en una dirección distinta y se balancea un poco. Además, entra con una transición de unos 9–14 fotogramas, distinta cada vez: `punch`, `pop`, `slide_left`, `slide_right`, `slide_up`, `spin`, `fade` y `shake`. Para usar solo algunas: `GIF_TRANSITIONS=punch,pop,fade`. Para cortes secos: `GIF_TRANSITIONS=none`.
+6. **Imágenes fijas:** si un recurso no se mueve y su frase dura más de `GIF_STATIC_MAX_SEC` (2 s), el resto de la frase pasa a otro GIF.
 
 ### Biblioteca local
 - **Configuración:** define la carpeta en `.env` con `GIF_LIBRARY_DIR=C:/ruta/a/tu/carpeta` (o usa `--library`). Acepta `.gif`, `.mp4`, `.webm`, `.mov`, `.png`, `.jpg` y `.webp`.
 - **Etiquetado automático:** los archivos nuevos se describen con **Gemini** a partir de un fotograma (personaje, emoción y etiquetas en inglés) y se guardan en `library.json`, dentro de esa misma carpeta. **El nombre del archivo da igual**: basta con soltar GIFs en la carpeta. Sin `GEMINI_API_KEY`, se usa el nombre del archivo como etiqueta.
+- **Solo favoritos en Giphy:** si hay `GIPHY_PRIORITY_USERS`, Giphy solo busca entre los GIFs de esos creadores y nunca descarga GIFs genéricos. Si la IA no encuentra nada exacto, usa el GIF de la biblioteca más parecido (`GIPHY_ONLY_FAVORITES=0` vuelve a permitir los genéricos).
 - **Creadores favoritos de Giphy:** pon `GIPHY_PRIORITY_USERS=graggletwo,rgull1t` en `.env`. Todos sus GIFs se descargan a la biblioteca y una vez al día se comprueba si hay nuevos. Se marcan como **FAVORITO**, y tanto la IA como la búsqueda local los eligen antes que el resto. En las búsquedas normales de Giphy, sus GIFs también salen primero. Solo funciona con perfiles públicos y verificados; si la API no devuelve nada, descarga sus GIFs a mano a la carpeta.
 - **Tu humor:**
   - Gemini mira 3 fotogramas de cada GIF (inicio, mitad y final) y escribe en español en qué situación funciona como chiste.

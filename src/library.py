@@ -503,7 +503,7 @@ class GifLibrary:
                 return path if path.is_file() else None
         return None
 
-    def search(self, query: str, exclude: Iterable[str] = (), limit: int = 5) -> list[Path]:
+    def search(self, query: str, exclude: Iterable[str] = (), limit: int = 5, min_score: float = 0.5) -> list[Path]:
         """Archivos ordenados por coincidencia de palabras con la consulta."""
         wanted = keywords(query)
         if not wanted:
@@ -524,7 +524,7 @@ class GifLibrary:
                 score += 0.3  # los GIFs de los usuarios favoritos ganan en igualdad de condiciones
             scored.append((score, entry.file))
         scored.sort(reverse=True)
-        return [self.folder / name for score, name in scored[:limit] if score >= 0.5]
+        return [self.folder / name for score, name in scored[:limit] if score >= min_score]
 
     # ---------------------------------------------------------- crecer
     def add_downloaded(self, src: Path, query: str, provider: str, title: str = "", item_id: str = "") -> Path | None:

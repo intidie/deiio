@@ -18,7 +18,9 @@ el B-roll ya situado en V2.
 from __future__ import annotations
 
 import logging
+import math
 import os
+import random
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from urllib.parse import quote
@@ -221,6 +223,156 @@ def _motion_filter(parent: ET.Element, animation: str, base: float, length: int)
 
 
 # ---------------------------------------------------------------------------
+# Modo reacciones: zoom continuo + transiciones de entrada variadas
+# ---------------------------------------------------------------------------
+
+#: Entradas disponibles (``GIF_TRANSITIONS`` en .env para elegir; ``none`` = corte seco).
+TRANSITIONS = ("punch", "pop", "slide_left", "slide_right", "slide_up", "spin", "fade", "shake")
+REACTION_ZOOM = 0.18  # +18 % de zoom a lo largo de cada GIF
+DRIFT = 0.05  # desplazamiento continuo (unidades de centro de Basic Motion)
+TILT_DEG = 1.5  # balanceo suave de un lado a otro
+#: Duración (fotogramas) de cada entrada.
+ENTRY_FRAMES = {"punch": 9, "pop": 12, "spin": 14, "slide_left": 11, "slide_right": 11,
+                "slide_up": 11, "shake": 14, "fade": 10}
+
+
+def transition_cycle(count: int) -> list[str]:
+    """Una transición por GIF, variando y sin repetir la anterior (orden fijo por ejecución)."""
+    raw = os.environ.get("GIF_TRANSITIONS", "").strip().lower()
+    if raw in ("none", "0", "no"):
+        return ["none"] * count
+    chosen = [t.strip() for t in raw.split(",") if t.strip() in TRANSITIONS] or list(TRANSITIONS)
+    rng = random.Random(len(chosen) * 7919 + count)
+    out: list[str] = []
+    while len(out) < count:
+        block = chosen[:]
+        rng.shuffle(block)
+        if out and len(block) > 1 and block[0] == out[-1]:
+            block.append(block.pop(0))
+        out += block
+    return out[:count]
+
+
+def _param(effect: ET.Element, pid: str, name: str, lo: float, hi: float,
+           value: float | tuple[float, float], keyframes: list[tuple[int, float | tuple[float, float]]]) -> None:
+    p = _sub(effect, "parameter")
+    _sub(p, "parameterid", pid)
+    _sub(p, "name", name)
+    if not isinstance(value, tuple):
+        _sub(p, "valuemin", _fmt(lo))
+        _sub(p, "valuemax", _fmt(hi))
+        _sub(p, "value", _fmt(value))
+    else:
+        val = _sub(p, "value")
+        _sub(val, "horiz", _fmt(value[0]))
+        _sub(val, "vert", _fmt(value[1]))
+    for when, v in keyframes:
+        _keyframe(p, when, v)
+
+
+def _effect(parent: ET.Element, name: str, effect_id: str) -> ET.Element:
+    filt = _sub(parent, "filter")
+    effect = _sub(filt, "effect")
+    _sub(effect, "name", name)
+    _sub(effect, "effectid", effect_id)
+    _sub(effect, "effectcategory", "motion")
+    _sub(effect, "effecttype", "motion")
+    _sub(effect, "mediatype", "video")
+    return effect
+
+
+def _reaction_motion(
+    parent: ET.Element, base: float, length: int, transition: str,
+    number: int, offset: int, total: int,
+) -> None:
+    """Basic Motion dinámico para el GIF ``number``.
+
+    - Todo el tiempo: zoom (alternando acercar/alejar), desplazamiento lento en una
+      dirección distinta por GIF y un ligero balanceo. Se calcula sobre la duración
+      total del GIF, así que continúa sin saltos entre los tramos de un bucle.
+    - Al principio: una entrada animada de ~8-14 fotogramas.
+    """
+    rng = random.Random(number * 104729 + 17)
+    zoom_in = number % 2 == 0
+    angle = rng.uniform(0, 6.283)
+    dx, dy = DRIFT * math.cos(angle), DRIFT * math.sin(angle)
+    tilt = rng.choice((-1, 1)) * TILT_DEG
+
+    def progress(frame: int) -> float:
+        return min(max((offset + frame) / max(total, 1), 0.0), 1.0)
+
+    def scale(frame: int) -> float:
+        k = progress(frame)
+        return base * (1 + REACTION_ZOOM * (k if zoom_in else 1 - k))
+
+    def center(frame: int) -> tuple[float, float]:
+        k = progress(frame) - 0.5  # de -0.5 a +0.5: el GIF cruza el centro a mitad
+        return (dx * k * 2, dy * k * 2)
+
+    def rotation(frame: int) -> float:
+        return tilt * (progress(frame) * 2 - 1)
+
+    Kf = list[tuple[int, float | tuple[float, float]]]
+    scale_kfs: Kf = []
+    center_kfs: Kf = []
+    rotation_kfs: Kf = []
+    opacity_kfs: Kf = []
+
+    def add(pos: tuple[float, float], frame: int) -> tuple[float, float]:
+        c = center(frame)
+        return (c[0] + pos[0], c[1] + pos[1])
+
+    entry = transition if offset == 0 else "none"
+    n = ENTRY_FRAMES.get(entry, 0)
+    if n and length <= n + 4:
+        entry, n = "none", 0  # tramo demasiado corto para una entrada
+    if entry == "punch":
+        scale_kfs = [(0, scale(0) * 1.45), (n // 2, scale(n // 2) * 0.96), (n, scale(n))]
+    elif entry == "pop":
+        scale_kfs = [(0, scale(0) * 0.2), (n * 2 // 3, scale(n * 2 // 3) * 1.12), (n, scale(n))]
+    elif entry == "spin":
+        scale_kfs = [(0, scale(0) * 0.5), (n, scale(n))]
+        rotation_kfs = [(0, -35.0), (n * 2 // 3, rotation(n * 2 // 3) + 4.0), (n, rotation(n))]
+    elif entry in ("slide_left", "slide_right", "slide_up"):
+        origin = {"slide_left": (-1.1, 0.0), "slide_right": (1.1, 0.0), "slide_up": (0.0, 1.1)}[entry]
+        over = (-origin[0] * 0.06, -origin[1] * 0.06)  # se pasa un poco y vuelve
+        center_kfs = [(0, add(origin, 0)), (n * 2 // 3, add(over, n * 2 // 3)), (n, center(n))]
+    elif entry == "shake":
+        jolts = [(0.06, 0.0), (-0.05, 0.02), (0.04, -0.02), (-0.03, 0.01), (0.02, -0.01), (0.0, 0.0)]
+        step = max(n // (len(jolts) - 1), 1)
+        center_kfs = [(i * step, add(j, i * step)) for i, j in enumerate(jolts)]
+        scale_kfs = [(0, scale(0) * 1.1), (n, scale(n))]
+    elif entry == "fade":
+        opacity_kfs = [(0, 0.0), (n, 100.0)]
+        scale_kfs = [(0, scale(0) * 1.15), (n, scale(n))]
+
+    # Movimiento continuo hasta el final del tramo (con un punto intermedio para que no sea lineal en Premiere).
+    mid = (n + length) // 2
+    scale_kfs = (scale_kfs or [(0, scale(0))]) + [(mid, scale(mid)), (length, scale(length))]
+    center_kfs = (center_kfs or [(0, center(0))]) + [(mid, center(mid)), (length, center(length))]
+    rotation_kfs = (rotation_kfs or [(0, rotation(0))]) + [(mid, rotation(mid)), (length, rotation(length))]
+
+    effect = _effect(parent, "Basic Motion", "basic")
+    _param(effect, "scale", "Scale", 0, 1000, scale(0), _dedupe(scale_kfs))
+    _param(effect, "rotation", "Rotation", -8640, 8640, rotation(0), _dedupe(rotation_kfs))
+    _param(effect, "center", "Center", 0, 0, center(0), _dedupe(center_kfs))
+    if opacity_kfs:
+        effect = _effect(parent, "Opacity", "opacity")
+        _param(effect, "opacity", "opacity", 0, 100, 100.0, opacity_kfs)
+
+
+def _dedupe(kfs: list[tuple[int, float | tuple[float, float]]]) -> list[tuple[int, float | tuple[float, float]]]:
+    """Keyframes en orden y sin dos en el mismo fotograma (gana el primero)."""
+    seen: set[int] = set()
+    out = []
+    for when, value in sorted(kfs, key=lambda kf: kf[0]):
+        if when not in seen:
+            seen.add(when)
+            out.append((when, value))
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Construcción del XML
 # ---------------------------------------------------------------------------
 
@@ -287,7 +439,9 @@ def _clipitem(
     file_ids: dict[str, str],
     animate: bool = True,
     layout: str = "cover",
+    fx: tuple[str, int, int, int] | None = None,
 ) -> None:
+    """``fx`` = (transición, número de GIF, desplazamiento del tramo, duración total) en modo reacciones."""
     length = end - start
     path = Path(asset.path)
     width = asset.width or SEQ_WIDTH
@@ -327,17 +481,23 @@ def _clipitem(
     _sub(source, "trackindex", 1)
 
     animation = asset.scene.animation if animate else "static"
-    if layout == "original":
-        # Proporción original, sin recortes, centrado: lo más grande que quepa en la caja
-        # (por defecto 1080 de ancho x 1920 de alto: un GIF horizontal ocupa todo el ancho).
-        w, h = asset.width or BOX_WIDTH, asset.height or BOX_WIDTH
-        _motion_filter(clip, animation, min(BOX_WIDTH / w, BOX_HEIGHT / h) * 100.0, length)
-    elif layout == "square":
-        # Cuadro 1:1 de SQUARE_SIZE centrado: el lado corto ocupa 1080 px y el
-        # sobrante se recorta a partes iguales (sin deformar).
-        short_side = min(asset.width or SQUARE_SIZE, asset.height or SQUARE_SIZE)
-        _motion_filter(clip, animation, SQUARE_SIZE / short_side * 100.0, length)
-        _crop_filter(clip, square_crop(asset.width, asset.height))
+    if layout in ("original", "square"):
+        if layout == "original":
+            # Proporción original, sin recortes, centrado: lo más grande que quepa en la caja
+            # (por defecto 1080 de ancho x 1920 de alto: un GIF horizontal ocupa todo el ancho).
+            w, h = asset.width or BOX_WIDTH, asset.height or BOX_WIDTH
+            base = min(BOX_WIDTH / w, BOX_HEIGHT / h) * 100.0
+        else:
+            # Cuadro 1:1 de SQUARE_SIZE centrado: el lado corto ocupa el cuadro y el
+            # sobrante se recorta a partes iguales (sin deformar).
+            base = SQUARE_SIZE / min(asset.width or SQUARE_SIZE, asset.height or SQUARE_SIZE) * 100.0
+        if fx is not None:
+            transition, number, offset, total = fx
+            _reaction_motion(clip, base, length, transition, number, offset, total)
+        else:
+            _motion_filter(clip, animation, base, length)
+        if layout == "square":
+            _crop_filter(clip, square_crop(asset.width, asset.height))
     else:
         fit = asset.scene.visual_type == "meme"
         _motion_filter(clip, animation, _base_scale(asset.width, asset.height, fit=fit), length)
@@ -400,13 +560,18 @@ def _build_tree(
     v2 = _sub(video, "track")
     file_ids: dict[str, str] = {}
     index = 0
-    for asset, start, end in placements:
+    transitions = transition_cycle(len(placements)) if layout in ("original", "square") else []
+    for number, (asset, start, end) in enumerate(placements):
         pieces = _split_for_loop(asset, start, end)
         # En bucle, la animación reiniciaría a cada vuelta: el GIF ya se mueve solo.
         animate = len(pieces) == 1
         for piece_start, piece_end in pieces:
             index += 1
-            _clipitem(v2, index, asset, piece_start, piece_end, file_ids, animate=animate, layout=layout)
+            fx = None
+            if transitions:
+                # El zoom sigue a lo largo de todo el GIF aunque se repita en bucle; la entrada, solo al principio.
+                fx = (transitions[number], number, piece_start - start, end - start)
+            _clipitem(v2, index, asset, piece_start, piece_end, file_ids, animate=animate, layout=layout, fx=fx)
     _sub(v2, "enabled", "TRUE")
     _sub(v2, "locked", "FALSE")
 
