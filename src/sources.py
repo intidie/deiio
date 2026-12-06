@@ -450,7 +450,8 @@ class GiphySource(MediaSource):
         if favorites and giphy_only_favorites():
             # Nada genérico: solo GIFs de los creadores favoritos ("@usuario consulta").
             items = []
-            for user in favorites:
+            low = set(giphy_low_priority_users())
+            for user in sorted(favorites, key=lambda u: u in low):  # los de marca de agua, al final
                 data = self._get_json(self.URL, params={
                     "api_key": self.api_key, "q": f"@{user} {strip_meme_words(query)}"[:50],
                     "limit": 10, "rating": os.environ.get("GIPHY_RATING", "pg-13"),
@@ -488,6 +489,12 @@ class GiphySource(MediaSource):
 def giphy_priority_users() -> list[str]:
     """Usuarios de GIPHY cuyos GIFs se priorizan (``GIPHY_PRIORITY_USERS``, separados por comas)."""
     raw = os.environ.get("GIPHY_PRIORITY_USERS", "")
+    return [u.strip().lstrip("@").lower() for u in raw.split(",") if u.strip().lstrip("@")]
+
+
+def giphy_low_priority_users() -> list[str]:
+    """Creadores favoritos con menos prioridad (``GIPHY_LOW_PRIORITY_USERS``), p. ej. por marcas de agua."""
+    raw = os.environ.get("GIPHY_LOW_PRIORITY_USERS", "")
     return [u.strip().lstrip("@").lower() for u in raw.split(",") if u.strip().lstrip("@")]
 
 

@@ -37,6 +37,13 @@ from PIL import Image
 logger = logging.getLogger(__name__)
 
 INDEX_FILENAME = "library.json"
+#: Análisis compartido dentro del repo: en otro equipo, los GIFs con el mismo nombre
+#: recuperan su descripción sin volver a llamar a Gemini.
+SHARED_ANALYSIS = Path(__file__).resolve().parents[1] / "biblioteca" / "analisis_gifs.json"
+#: Carpeta por defecto si no hay GIF_LIBRARY_DIR (ignorada por git).
+DEFAULT_LIBRARY_DIR = Path(__file__).resolve().parents[1] / "biblioteca_gifs"
+_SHARED_FIELDS = ("file", "size", "kind", "title", "emotion", "tags", "description",
+                  "use_when", "source", "tagged_by", "tag_version")
 STYLE_FILENAME = "estilo.txt"
 NOTES_FILENAME = "notas.txt"
 #: Sube al cambiar el prompt de etiquetado: los archivos con versión menor se re-etiquetan.
@@ -79,6 +86,7 @@ class LibraryEntry:
     source: str = "local"  # "local" | "giphy" | "giphy:@usuario" | ...
     tagged_by: str = ""  # "gemini" | "filename" | "giphy"
     favorite: bool = False  # GIF de un usuario favorito de GIPHY
+    low_priority: bool = False  # de un creador con marca de agua (GIPHY_LOW_PRIORITY_USERS)
     use_when: str = ""  # en español: situaciones en las que funciona como chiste
     tag_version: int = 0
     notes: str = field(default="", metadata={"transient": True})  # de notas.txt (no se guarda)
@@ -99,6 +107,8 @@ class LibraryEntry:
         if self.use_when:
             parts.append("usar: " + self.use_when)
         line = f"{self.file} :: " + " | ".join(parts)
+        if self.low_priority:
+            return line + " | MARCA DE AGUA"
         return line + " | FAVORITO" if self.favorite else line
 
 
@@ -219,7 +229,8 @@ class GifLibrary:
     def from_env(cls, override: Path | None = None) -> "GifLibrary | None":
         folder = override or (Path(os.environ["GIF_LIBRARY_DIR"]) if os.environ.get("GIF_LIBRARY_DIR") else None)
         if folder is None:
-            return None
+            folder = DEFAULT_LIBRARY_DIR  # instalación nueva: carpeta dentro del repo
+            logger.info("GIF_LIBRARY_DIR no definido: se usa %s", folder)
         return cls(Path(folder).expanduser())
 
     # ---------------------------------------------------------- índice
@@ -266,6 +277,8 @@ class GifLibrary:
                     source=entry.source if entry else "local",
                     favorite=entry.favorite if entry else False,
                 )
+                if entry is None:
+                    self._apply_shared(self.entries[path.name])
         for gone in set(self.entries) - present:
             del self.entries[gone]
         self._load_notes()
@@ -332,7 +345,45 @@ class GifLibrary:
                 len(pending), tagged, len(pending) - tagged,
             )
         self.save()
+        self.export_shared()
         logger.info("Biblioteca: %d archivos en %s", len(self.entries), self.folder)
+
+    # ---------------------------------------------------------- análisis compartido (repo)
+    def _shared(self) -> dict[str, dict[str, Any]]:
+        if not hasattr(self, "_shared_cache"):
+            self._shared_cache: dict[str, dict[str, Any]] = {}
+            try:
+                data = json.loads(SHARED_ANALYSIS.read_text(encoding="utf-8"))
+                self._shared_cache = {item["file"]: item for item in data.get("gifs", []) if item.get("file")}
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        return self._shared_cache
+
+    def _apply_shared(self, entry: LibraryEntry) -> None:
+        """Recupera la descripción de un GIF ya analizado en otro equipo (mismo nombre)."""
+        item = self._shared().get(entry.file)
+        if not item or item.get("kind", entry.kind) != entry.kind:
+            return
+        for key in ("title", "emotion", "description", "use_when", "source", "tagged_by"):
+            setattr(entry, key, str(item.get(key) or getattr(entry, key)))
+        entry.tags = list(item.get("tags") or [])
+        entry.tag_version = int(item.get("tag_version") or 0)
+
+    def export_shared(self) -> None:
+        """Guarda en el repo el análisis de Gemini (se suma a lo que ya hubiera)."""
+        merged = dict(self._shared())
+        for entry in self.entries.values():
+            if entry.tagged_by == "gemini":
+                merged[entry.file] = {k: v for k, v in asdict(entry).items() if k in _SHARED_FIELDS}
+        if merged == self._shared() and SHARED_ANALYSIS.is_file():
+            return
+        try:
+            SHARED_ANALYSIS.parent.mkdir(parents=True, exist_ok=True)
+            payload = {"gifs": sorted(merged.values(), key=lambda item: item["file"].lower())}
+            SHARED_ANALYSIS.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+            self._shared_cache = merged
+        except OSError as exc:
+            logger.debug("No se pudo guardar el análisis compartido: %s", exc)
 
     def _tag_with_gemini(self, entries: list[LibraryEntry]) -> int:
         """Describe los archivos con Gemini en lotes. Devuelve cuántos se etiquetaron."""
@@ -480,16 +531,24 @@ class GifLibrary:
     def mark_favorites(self, users: list[str]) -> None:
         """Favoritos: lo descargado de esos usuarios y los archivos cuyo nombre los menciona
         (p. ej. "Itsburger010 GIF.gif" bajado a mano)."""
+        from .sources import giphy_low_priority_users
+
         names = [u.lower() for u in users]
+        low = giphy_low_priority_users()
+
+        def belongs(entry: LibraryEntry, users_: list[str]) -> bool:
+            from_user = entry.source.startswith("giphy:@") and entry.source[7:] in users_
+            return from_user or any(n in entry.file.lower() for n in users_)
+
         for entry in self.entries.values():
-            from_user = entry.source.startswith("giphy:@") and entry.source[7:] in names
-            if from_user or any(n in entry.file.lower() for n in names):
+            if belongs(entry, names):
                 entry.favorite = True
+            entry.low_priority = bool(low) and belongs(entry, low)
 
     # ---------------------------------------------------------- consulta
     def catalog(self, limit: int = 600) -> list[str]:
         """Líneas para que el LLM elija un archivo por su nombre exacto (favoritos primero)."""
-        ordered = sorted(self.entries.values(), key=lambda e: (not e.favorite, e.file.lower()))
+        ordered = sorted(self.entries.values(), key=lambda e: (e.low_priority, not e.favorite, e.file.lower()))
         return [e.catalog_line() for e in ordered][:limit]
 
     def path_of(self, name: str) -> Path | None:
@@ -520,7 +579,9 @@ class GifLibrary:
             # Fracción de la consulta cubierta; las etiquetas/título pesan más que la descripción.
             strong = keywords(" ".join([entry.title, " ".join(entry.tags), Path(entry.file).stem]))
             score = len(common) / len(wanted) + 0.5 * len(wanted & strong) / len(wanted)
-            if entry.favorite:
+            if entry.low_priority:
+                score -= 0.4  # marca de agua: solo si coincide claramente mejor
+            elif entry.favorite:
                 score += 0.3  # los GIFs de los usuarios favoritos ganan en igualdad de condiciones
             scored.append((score, entry.file))
         scored.sort(reverse=True)

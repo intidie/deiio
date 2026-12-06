@@ -343,7 +343,7 @@ class AssetFetcher:
     def _least_used_favorites(self, exclude: list[str]) -> list[Path]:
         assert self.library is not None
         pool = [e for e in self.library.entries.values() if e.file not in exclude]
-        favorites = [e for e in pool if e.favorite] or pool
+        favorites = [e for e in pool if e.favorite and not e.low_priority] or [e for e in pool if e.favorite] or pool
         favorites.sort(key=lambda e: (self._library_uses.get(e.file, 0), e.file))
         return [self.library.folder / e.file for e in favorites[:2]]
 

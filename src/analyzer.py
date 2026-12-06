@@ -747,6 +747,7 @@ Cada GIF de la biblioteca trae "usar:", que dice en qué situación funciona com
 
 Para CADA fragmento devuelve un GIF:
 - Prioriza los GIFs FAVORITO: si uno encaja razonablemente, elígelo antes que cualquier otro.
+- Los que terminan en "| MARCA DE AGUA" tienen marcas de agua molestas: úsalos poco, solo cuando encajen claramente mejor que cualquier otro.
 - Después, prioriza el resto de la BIBLIOTECA: si un GIF encaja con lo que se dice o con la emoción del momento, pon su número en "library_file" (ej.: "#12").
 - Elige SIEMPRE un GIF de la BIBLIOTECA: no hay GIFs genéricos de respaldo. Si ninguno encaja perfecto, el que mejor transmita la emoción o el subtexto de la frase.
 - En "search_query" pon una búsqueda EN INGLÉS, de 1 a 4 palabras, como la escribiría alguien buscando un GIF de reacción (ej.: "facepalm", "mind blown", "slow clap", "this is fine", "crying laughing", "money flying").
@@ -915,7 +916,8 @@ def _shortlist(catalog: list[tuple[str, str, bool]], batch_text: str, budget: in
     wanted = _words(batch_text)
     scored = []
     for i, (_, line, favorite) in enumerate(catalog):
-        score = len(wanted & _words(line)) + (1.5 if favorite else 0.0) + random.random() * 1.2
+        bonus = -1.5 if line.rstrip().endswith("MARCA DE AGUA") else (1.5 if favorite else 0.0)
+        score = len(wanted & _words(line)) + bonus + random.random() * 1.2
         scored.append((score, i))
     scored.sort(reverse=True)
     chosen: list[int] = []
