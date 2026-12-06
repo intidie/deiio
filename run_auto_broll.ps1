@@ -54,7 +54,7 @@ Write-Host "Guion: $(if ($script) { $script } else { '(sin guion)' })"
 Write-Host ""
 Write-Host "Tono del guion:"
 Write-Host "  [1] Humor: tu biblioteca y tus creadores favoritos (Enter)"
-Write-Host "  [2] Serio: finanzas, GIFs genericos + imagenes, cortes secos y huecos sin nada"
+Write-Host "  [2] Serio: finanzas, gancho con tus creadores, GIFs + imagenes del tema, huecos"
 Write-Host "  [3] Ultra serio: totalmente serio, nada de humor y movimiento sobrio"
 $toneChoice = Read-Host "Elige 1, 2 o 3"
 $tone = switch ($toneChoice) { "2" { "serio" } "3" { "ultra_serio" } default { "humor" } }

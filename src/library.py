@@ -546,9 +546,14 @@ class GifLibrary:
             entry.low_priority = bool(low) and belongs(entry, low)
 
     # ---------------------------------------------------------- consulta
-    def catalog(self, limit: int = 600) -> list[str]:
-        """Líneas para que el LLM elija un archivo por su nombre exacto (favoritos primero)."""
-        ordered = sorted(self.entries.values(), key=lambda e: (e.low_priority, not e.favorite, e.file.lower()))
+    def catalog(self, limit: int = 600, creators_only: bool = False) -> list[str]:
+        """Líneas para que el LLM elija un archivo por su nombre exacto (favoritos primero).
+
+        ``creators_only``: solo los creadores favoritos sin marca de agua (tono serio).
+        """
+        entries = [e for e in self.entries.values()
+                   if not creators_only or (e.favorite and not e.low_priority)]
+        ordered = sorted(entries, key=lambda e: (e.low_priority, not e.favorite, e.file.lower()))
         return [e.catalog_line() for e in ordered][:limit]
 
     def path_of(self, name: str) -> Path | None:

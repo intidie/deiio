@@ -49,6 +49,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--model",
+        default=None,
+        help="Modelo concreto del proveedor (p. ej. openai/gpt-oss-20b, gemini-flash-lite-latest, opus). "
+             "Por defecto, el de .env o el del proveedor.",
+    )
+    parser.add_argument(
         "--whisper-model",
         default="base",
         help="Modelo de faster-whisper (tiny, base, small, medium, large-v3...). Por defecto: base.",
@@ -68,7 +74,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="humor",
         help=(
             "Tono del guion (modo reactions). humor = biblioteca local y creadores favoritos; "
-            "serio = finanzas y temas serios: GIFs genéricos de Giphy, imágenes de DuckDuckGo, cortes secos y huecos; "
+            "serio = finanzas: gancho con un GIF de tus creadores, GIFs genéricos e imágenes del tema, cortes secos y huecos; "
             "ultra_serio = totalmente serio, sin nada de humor y con movimiento sobrio."
         ),
     )
@@ -134,6 +140,59 @@ def _scenes_mode(path: Path) -> str:
         return "classic"
 
 
+#: Prefijo de las líneas para la interfaz gráfica (protocolo por stdout/stdin).
+GUI_MARK = "@@"
+_PROVIDER_CLI = {"groq": "cloud", "gemini": "gemini", "ollama": "local", "claude-code": "claude"}
+
+
+def ask_replacement(exc: "Exception") -> "object | None":
+    """Un modelo se agotó: pide otro por stdin (terminal o interfaz) y lo devuelve; None = cancelar.
+
+    Respuesta aceptada: ``proveedor`` o ``proveedor:modelo`` (cloud, gemini, local, claude),
+    o una línea JSON ``{"provider": ..., "model": ...}``. Línea vacía = cancelar.
+    """
+    import json
+
+    from src.analyzer import get_provider
+
+    info = {
+        "provider": _PROVIDER_CLI.get(getattr(exc, "provider", ""), getattr(exc, "provider", "")),
+        "model": getattr(exc, "model", ""),
+        "detail": str(getattr(exc, "detail", ""))[:300],
+    }
+    print(f"{GUI_MARK}QUOTA {json.dumps(info, ensure_ascii=False)}", flush=True)
+    logger.warning("%s", exc)
+    for _ in range(5):
+        print(
+            "Elige otro para continuar: proveedor[:modelo] (cloud, gemini, local, claude; "
+            "p. ej. gemini o cloud:openai/gpt-oss-20b). Enter = cancelar: ",
+            end="", flush=True,
+        )
+        try:
+            line = sys.stdin.readline()
+        except (OSError, ValueError):
+            return None
+        if not sys.stdin.isatty():
+            print(flush=True)  # sin eco en una tubería: cierra la línea de la pregunta
+        line = (line or "").strip()
+        if not line:
+            return None
+        try:
+            if line.startswith("{"):
+                choice = json.loads(line)
+                name, model = str(choice.get("provider") or ""), str(choice.get("model") or "")
+            else:
+                name, _, model = line.partition(":")
+            provider = get_provider(name.strip(), model.strip() or None)
+        except (RuntimeError, ValueError) as err:
+            print(f"{GUI_MARK}QUOTA_ERROR {err}", flush=True)
+            logger.error("%s", err)
+            continue
+        print(f"{GUI_MARK}PROVIDER {_PROVIDER_CLI.get(provider.name, provider.name)}:{provider.model}", flush=True)
+        return provider
+    return None
+
+
 def run(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     logging.basicConfig(
@@ -172,7 +231,7 @@ def run(argv: list[str] | None = None) -> int:
     # Biblioteca local (se sincroniza y etiqueta lo nuevo con Gemini). Es de humor:
     # en los tonos serios no se usa y los GIFs salen de Giphy genérico.
     library = None
-    if tone == "humor":
+    if tone != "ultra_serio":  # en "serio" solo se usan los GIFs de los creadores favoritos
         library = GifLibrary.from_env(args.library.expanduser().resolve() if args.library else None)
     if library is not None:
         from src.sources import giphy_priority_users
@@ -204,23 +263,23 @@ def run(argv: list[str] | None = None) -> int:
         scenes = load_scenes(scenes_json)
     else:
         script_text = read_script(script_path) if script_path else None
-        provider = get_provider(args.provider)
+        provider = get_provider(args.provider, args.model)
         logger.info("[2/4] Generando escenas con %s (%s)...", args.provider, provider.model)
         if reactions:
             words = load_words(transcript_json)
             if not words:
                 logger.error("transcript.json no tiene tiempos por palabra; vuelve a transcribir sin --reuse.")
                 return 1
-            scenes = ReactionAnalyzer(provider, tone=tone).analyze(
+            scenes = ReactionAnalyzer(provider, tone=tone, on_quota=ask_replacement).analyze(
                 words,
                 output,
                 script_text=script_text,
-                library_catalog=library.catalog() if library else None,
+                library_catalog=library.catalog(creators_only=tone == "serio") if library else None,
                 library_files=set(library.entries) if library else None,
-                style_notes=library.style_notes() if library else "",
+                style_notes=library.style_notes() if library and tone == "humor" else "",
             )
         else:
-            scenes = SceneAnalyzer(provider).analyze(segments, output, script_text=script_text)
+            scenes = SceneAnalyzer(provider, on_quota=ask_replacement).analyze(segments, output, script_text=script_text)
     if not scenes:
         logger.error("El LLM no generó escenas válidas.")
         return 1
@@ -256,6 +315,7 @@ def run(argv: list[str] | None = None) -> int:
         cuts=tone == "serio",
     )
     logger.info("Listo: %s", timeline)
+    print(f"{GUI_MARK}DONE {timeline}", flush=True)
     return 0
 
 
@@ -267,7 +327,8 @@ def main() -> None:
         sys.exit(130)
     except RuntimeError as exc:  # errores de configuración (API key, Ollama caído, etc.)
         logger.error("%s", exc)
-        sys.exit(1)
+        # 3 = modelo agotado y no se eligió otro (la transcripción queda guardada: usa --reuse).
+        sys.exit(3 if type(exc).__name__ == "QuotaExhaustedError" else 1)
 
 
 if __name__ == "__main__":

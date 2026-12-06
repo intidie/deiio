@@ -44,7 +44,7 @@ Pone un **GIF de reacción por cada frase** del guion, al estilo de los comentar
 | Tono | Para qué | GIFs | Movimiento |
 |---|---|---|---|
 | `humor` (por defecto) | Reels de humor | Tu biblioteca local y tus creadores favoritos de Giphy | Dinámico: zoom, balanceo y 8 entradas distintas |
-| `serio` | Finanzas y temas serios | Sin tus creadores ni tu biblioteca. Para cada frase, la IA elige: **GIF** genérico de Giphy (conceptos: subida, caída, ahorro; como mucho uno de cada cuatro con humor), **imagen de DuckDuckGo** (cosas concretas: personas, empresas, logos, sucesos como «Black Monday 1987») o **hueco** sin nada, para que se vea al presentador (presentación, opiniones, conclusiones, preguntas; uno de cada cuatro, aproximadamente) | Sin transiciones (corte seco), con zoom continuo |
+| `serio` | Finanzas y temas serios | Empieza con un GIF de tus creadores favoritos como gancho (`graggletwo`, `Itsburger010`; nunca los de marca de agua) y pone alguno suelto más, como mucho uno de cada siete frases. El resto prioriza el tema: para cada frase, la IA elige: **GIF** genérico de Giphy (conceptos: subida, caída, ahorro), **imagen de DuckDuckGo** (cosas concretas: personas, empresas, logos, sucesos como «Black Monday 1987») o **hueco** sin nada, para que se vea al presentador (presentación, opiniones, conclusiones, preguntas; uno de cada cuatro, aproximadamente) | Sin transiciones (corte seco), con zoom continuo |
 | `ultra_serio` | Totalmente serio, cero humor | Vídeo stock de Pexels/Pixabay si tienes clave; si no, Giphy genérico filtrado: solo pasan GIFs cuyo título habla de finanzas, mercados o datos, y se descartan memes, dibujos, series cómicas y reacciones | Sobrio: zoom lento, sin balanceo, solo fundidos y deslizamientos |
 
 - En el lanzador de doble clic se elige con **[1] Humor, [2] Serio o [3] Ultra serio**.
@@ -114,7 +114,36 @@ Para cada escena se prueban las fuentes de su tipo **en orden**, hasta que una d
   - Know Your Meme: no tiene API.
   - Tenor: cerrado.
 
-## Lanzador con doble clic (Windows)
+## Interfaz gráfica (recomendada)
+
+```powershell
+.\.venv\Scripts\pythonw.exe gui.pyw
+```
+
+- **Archivos:** elige el audio y el guion, o arrástralos a la ventana. La carpeta de salida se rellena sola, junto al audio.
+- **Tono del guion:** Humor, Serio o Ultra serio.
+- **Inteligencia artificial:** proveedor y modelo. La lista de modelos se consulta a cada proveedor (se guarda 24 h; ⟳ la actualiza).
+- **Si un modelo se agota a mitad:** el trabajo se pone en pausa y aparece un aviso para elegir otro proveedor o modelo. Sigue desde la tanda en la que se quedó, sin repetir la transcripción. Si cancelas, la transcripción queda guardada y la próxima vez se reutiliza.
+- **Claves API:** botón arriba a la derecha. Solo muestra si cada clave está puesta (nunca su valor) y permite pegar una nueva; se guarda en `.env`.
+- **Opciones avanzadas:** modelo de Whisper, modo y encuadre.
+- **Progreso:** los 4 pasos, barra de progreso, registro en vivo con avisos en color, botón Cancelar y, al terminar, «Abrir carpeta» con `timeline.xml` seleccionado.
+- La ventana recuerda tus últimas elecciones (`%USERPROFILE%\.auto-broll\gui.json`).
+- El trabajo pesado corre en un proceso aparte: la ventana no se congela.
+
+Acceso directo en el escritorio:
+
+```powershell
+$ws = New-Object -ComObject WScript.Shell
+$lnk = $ws.CreateShortcut("$([Environment]::GetFolderPath('Desktop'))\auto-broll.lnk")
+$lnk.TargetPath = "$PWD\.venv\Scripts\pythonw.exe"
+$lnk.Arguments = "`"$PWD\gui.pyw`""
+$lnk.WorkingDirectory = "$PWD"
+$lnk.Save()
+```
+
+En la terminal (sin ventana), si un modelo se agota, `main.py` pregunta igual: escribe `gemini`, `cloud:openai/gpt-oss-20b`, etc., o pulsa Enter para cancelar (código de salida 3). También puedes fijar el modelo con `--model`.
+
+## Lanzador con doble clic (Windows, consola)
 
 `run_auto_broll.ps1` abre un selector para el audio y otro para el guion (puedes cancelar el del guion si no tienes). También puedes arrastrar el `.mp3` y el `.txt` juntos sobre el acceso directo. Después te pregunta el tono del guion (humor, serio o ultra serio) y qué proveedor usar y, al terminar, abre la carpeta de salida, que se crea junto al audio.
 
@@ -161,6 +190,7 @@ python main.py --audio .\locucion.mp3 --output .\broll_video01 --reuse
 | `--script` | Guion original `.txt` (opcional) |
 | `--output` | Carpeta de salida (por defecto `./output_<nombre_audio>`) |
 | `--tone` | `humor` (por defecto), `serio` o `ultra_serio` (ver «Tono del guion») |
+| `--model` | Modelo concreto del proveedor (p. ej. `openai/gpt-oss-20b`, `gemini-flash-lite-latest`, `opus`) |
 | `--provider` | `cloud` (Groq, por defecto), `gemini`, `local` (Ollama) o `claude` (Claude Code) |
 | `--whisper-model` | `tiny`, `base` (por defecto), `small`, `medium`, `large-v3` |
 | `--reuse` | Reutiliza `transcript.json` / `scenes.json` si ya existen |

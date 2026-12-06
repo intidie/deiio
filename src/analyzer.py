@@ -14,7 +14,7 @@ import re
 import time
 from abc import ABC
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .models import ANIMATIONS, Scene, Segment
 
@@ -31,6 +31,49 @@ _JSON_BLOCK_RE = re.compile(r"\{.*\}", re.DOTALL)
 
 class LLMResponseError(RuntimeError):
     """El LLM respondió, pero no se obtuvo JSON válido tras los reintentos."""
+
+
+class QuotaExhaustedError(RuntimeError):
+    """El proveedor agotó su cuota (límite diario, créditos o límite del plan).
+
+    No tiene sentido reintentar con el mismo modelo: hay que elegir otro.
+    """
+
+    def __init__(self, provider: str, model: str, detail: str = "") -> None:
+        self.provider, self.model, self.detail = provider, model, detail
+        super().__init__(
+            f"{provider} ({model}) agotó su cuota"
+            + (f": {detail[:300]}" if detail else "")
+            + ". Elige otro proveedor o modelo."
+        )
+
+
+#: Proveedor sustituto cuando uno se agota (None = abortar).
+QuotaHandler = Callable[[QuotaExhaustedError], "LLMProvider | None"]
+
+_QUOTA_MARKERS = (
+    "per day", "tokens per day", "requests per day", "(tpd)", "(rpd)", "daily",
+    "exceeded your current quota", "quota exceeded", "resource_exhausted", "resource has been exhausted",
+    "insufficient_quota", "insufficient credits", "credit balance", "billing",
+)
+
+
+def _is_quota_exhausted(exc: Exception) -> bool:
+    """429 que no se arregla esperando un minuto: límite diario, cuota o créditos agotados."""
+    import openai
+
+    if isinstance(exc, openai.APIStatusError) and exc.status_code == 402:
+        return True
+    if not isinstance(exc, openai.RateLimitError):
+        return False
+    detail = f"{exc} {getattr(exc, 'body', '')}".lower()
+    if any(marker in detail for marker in _QUOTA_MARKERS):
+        return True
+    retry_after = exc.response.headers.get("retry-after") if exc.response is not None else None
+    try:
+        return float(retry_after) > 120  # más de 2 minutos de espera: mejor cambiar de modelo
+    except (TypeError, ValueError):
+        return False
 
 
 def _is_transient(exc: Exception) -> bool:
@@ -160,12 +203,19 @@ class LLMProvider(ABC):
                     if attempt < MAX_RETRIES:
                         time.sleep(1.5 * attempt)
                     continue
+                if _is_quota_exhausted(exc):
+                    raise QuotaExhaustedError(self.name, self.model, str(exc)) from exc
                 if not _is_transient(exc):
                     raise RuntimeError(f"Error de la API de {self.name} ({self.model}): {exc}") from exc
                 last_exc = exc
                 logger.warning("Intento %d/%d falló: %s", attempt, MAX_RETRIES, exc)
             if attempt < MAX_RETRIES:
                 time.sleep(_retry_delay(last_exc, attempt))
+        import openai
+
+        if isinstance(last_exc, openai.RateLimitError):
+            # Tres 429 seguidos: el límite no se libera a tiempo, se trata como agotado.
+            raise QuotaExhaustedError(self.name, self.model, str(last_exc)) from last_exc
         if last_exc is not None and not isinstance(last_exc, (json.JSONDecodeError, ValueError)):
             # Errores de red / cuota persistentes: abortar en vez de generar B-roll sin sentido.
             raise RuntimeError(
@@ -468,10 +518,7 @@ class ClaudeCodeProvider(LLMProvider):
                         f"Claude Code no puede autenticarse ({message}). Ejecuta 'claude' y usa /login."
                     )
                 if "limit" in lowered or "usage" in lowered:
-                    raise RuntimeError(
-                        f"Claude Code alcanzó el límite de uso del plan ({message}). "
-                        "Espera al reinicio o usa --provider cloud / local."
-                    )
+                    raise QuotaExhaustedError(self.name, self.model, f"límite de uso del plan: {message}")
                 last_error = message
                 logger.warning("Intento %d/%d: Claude Code devolvió error: %s", attempt, MAX_RETRIES, message)
                 continue
@@ -492,20 +539,59 @@ class ClaudeCodeProvider(LLMProvider):
 PROVIDER_CHOICES: tuple[str, ...] = ("cloud", "gemini", "local", "claude")
 
 
-def get_provider(name: str) -> LLMProvider:
-    """Fábrica: 'cloud' -> Groq, 'gemini' -> Google Gemini, 'local' -> Ollama, 'claude' -> Claude Code."""
+def get_provider(name: str, model: str | None = None) -> LLMProvider:
+    """Fábrica: 'cloud' -> Groq, 'gemini' -> Google Gemini, 'local' -> Ollama, 'claude' -> Claude Code.
+
+    ``model`` sustituye al modelo por defecto (o al de .env) del proveedor.
+    """
     key = name.strip().lower()
+    provider: LLMProvider
     if key in ("cloud", "groq"):
-        return GroqProvider()
-    if key in ("gemini", "google"):
-        return GeminiProvider()
-    if key in ("local", "ollama"):
-        return OllamaProvider()
+        provider = GroqProvider()
+    elif key in ("gemini", "google"):
+        provider = GeminiProvider()
+    elif key in ("local", "ollama"):
+        provider = OllamaProvider()
+    elif key in ("claude", "claude-code", "claude_code"):
+        provider = ClaudeCodeProvider()
+    else:
+        raise ValueError(
+            f"Proveedor LLM desconocido: {name!r} (usa 'cloud', 'gemini', 'local' o 'claude')"
+        )
+    if model and model.strip():
+        provider.model = model.strip()
+    return provider
+
+
+#: Modelos de texto útiles; se descartan los de voz, imagen, embeddings, moderación, etc.
+_NON_CHAT_MODELS = (
+    "whisper", "tts", "audio", "embedding", "embed", "guard", "playai", "orpheus", "image",
+    "vision-preview", "live", "aqa", "imagen", "veo", "learnlm", "gemma-3n", "distil", "prompt-guard",
+)
+CLAUDE_CODE_MODELS: tuple[str, ...] = ("sonnet", "opus", "haiku")
+
+
+def list_models(name: str) -> list[str]:
+    """Modelos de chat disponibles para un proveedor (consulta su API; puede tardar ~1 s).
+
+    Lanza RuntimeError si falta la clave o el servicio no responde.
+    """
+    key = name.strip().lower()
     if key in ("claude", "claude-code", "claude_code"):
-        return ClaudeCodeProvider()
-    raise ValueError(
-        f"Proveedor LLM desconocido: {name!r} (usa 'cloud', 'gemini', 'local' o 'claude')"
-    )
+        return list(CLAUDE_CODE_MODELS)
+    provider = get_provider(key)
+    client = provider.client.with_options(timeout=15, max_retries=0)
+    ids = sorted({m.id.removeprefix("models/") for m in client.models.list().data})
+    chat = [m for m in ids if not any(x in m.lower() for x in _NON_CHAT_MODELS)]
+    if provider.name == "gemini":
+        # Solo la familia Gemini de texto; primero los alias "-latest" y las versiones estables.
+        chat = [m for m in chat if m.startswith("gemini-")
+                and not any(x in m for x in ("computer-use", "robotics", "native", "exp"))]
+        chat.sort(key=lambda m: ("latest" not in m, "preview" in m, [-int(n) for n in re.findall(r"\d+", m)[:2]], m))
+    preferred = [m for m in getattr(provider, "PREFERRED_MODELS", ()) if m in chat]
+    default = [provider.model] if provider.model in chat else []
+    ordered = list(dict.fromkeys(default + preferred + chat))
+    return ordered
 
 
 # --------------------------------------------------------------------------- #
@@ -652,12 +738,29 @@ def _fallback_scenes(chunk: list[Segment], offset: int = 0) -> list[dict[str, An
 # --------------------------------------------------------------------------- #
 # Analizador
 # --------------------------------------------------------------------------- #
+def _complete_switching(owner: Any, system: str, user: str,
+                        schema: dict[str, Any] | None = None) -> dict[str, Any]:
+    """``complete_json`` que, si el modelo se agota, pide otro a ``owner.on_quota`` y sigue."""
+    while True:
+        try:
+            return owner.provider.complete_json(system, user, schema=schema)
+        except QuotaExhaustedError as exc:
+            replacement = owner.on_quota(exc) if owner.on_quota else None
+            if replacement is None:
+                raise
+            logger.warning("Continuando con %s (%s)", replacement.name, replacement.model)
+            owner.provider = replacement
+
+
 class SceneAnalyzer:
     """Genera escenas de B-roll a partir de segmentos usando un LLMProvider."""
 
-    def __init__(self, provider: LLMProvider, chunk_size: int = CHUNK_SIZE) -> None:
+    def __init__(self, provider: LLMProvider, chunk_size: int = CHUNK_SIZE,
+                 on_quota: QuotaHandler | None = None) -> None:
         self.provider = provider
         self.chunk_size = max(1, chunk_size)
+        #: Si el proveedor se agota, esta función devuelve otro con el que seguir.
+        self.on_quota = on_quota
 
     def _analyze_chunk(
         self, chunk: list[Segment], script_text: str | None, offset: int
@@ -665,7 +768,7 @@ class SceneAnalyzer:
         user = _build_user_prompt(chunk, script_text)
         raw: list[dict[str, Any]] = []
         try:
-            data = self.provider.complete_json(SYSTEM_PROMPT, user)
+            data = _complete_switching(self, SYSTEM_PROMPT, user)
             scenes = data.get("scenes", [])
             if isinstance(scenes, list):
                 raw = [s for s in scenes if isinstance(s, dict)]
@@ -763,22 +866,29 @@ SERIOUS_SYSTEM_PROMPT = """Eres un editor de reels en español sobre finanzas, e
 Recibirás:
 - FRAGMENTOS: la narración partida en frases o ideas, con "id" y "text".
 - A veces, el GUION ORIGINAL completo, para entender el tema y el contexto.
+- A veces, CREADORES: GIFs de humor de los creadores favoritos del usuario, uno por línea: "#<número> :: <título> | <emoción> | <etiquetas> | usar: ...".
 
 Para CADA fragmento devuelve una búsqueda de GIF en "search_query":
 - EN INGLÉS, de 1 a 3 palabras COMUNES, tal como alguien la escribiría en GIPHY. GIPHY busca casi literal: nada de fechas, cifras, nombres técnicos ni jerga (mal: "1987 stock market", "black scholes formula", "stochastic volatility"; bien: "stock market", "stock crash", "math formula", "counting money", "piggy bank", "inflation", "credit card", "wall street", "calculator", "bitcoin", "bank", "real estate").
 - Ilustra el concepto o la consecuencia de la frase (subida, caída, ahorro, deuda, riesgo, crecimiento, decisión), no una palabra suelta: lee cada frase en el contexto del guion completo.
 - Varía: no repitas la misma búsqueda en fragmentos seguidos y alterna enfoques (dato, objeto, persona, lugar) a lo largo del video.
-- La mayoría de los GIFs ilustran el tema: gráficos, dinero, mercados, oficinas, ciudades, gente trabajando, objetos y conceptos económicos.
-- Puedes poner un GIF de reacción con humor (ej.: "shocked face", "slow clap", "this is fine", "mind blown") cuando la frase tenga ironía, una cifra sorprendente, una queja o un giro; como mucho uno de cada cuatro fragmentos.
+- PRIORIDAD: la gran mayoría de los fragmentos ilustran el TEMA (gráficos, dinero, mercados, oficinas, ciudades, gente trabajando, objetos y conceptos económicos).
+
+GIFs de los CREADORES (si hay lista): son el toque de humor del video. Pon "visual": "creator" y su número en "library_file" (ej.: "#4"):
+- El fragmento 1 SIEMPRE lleva un GIF de los CREADORES como gancho: el que mejor reaccione a la primera frase (sorpresa, intriga, exageración).
+- Después, solo uno que otro: como mucho uno de cada siete fragmentos, separados entre sí, y solo cuando la frase tenga ironía, una cifra sorprendente, una queja o un giro. Si dudas, ilustra el tema.
+- Rellena igual "search_query" con lo que expresa (ej.: "shocked face").
 
 Además de GIFs puedes usar IMÁGENES (fotos de un buscador web). En "visual" pon "gif" o "image":
 - "image" cuando la frase menciona algo CONCRETO y real que un GIF genérico no puede mostrar: una persona real, una empresa o su logo, un producto, un lugar, un suceso histórico, un documento, un gráfico de un dato concreto. Ahí "search_query" SÍ debe ser específica, con nombres y fechas, como se buscaría en Google Imágenes (ej.: "Black Monday 1987 stock market crash", "Warren Buffett", "Lehman Brothers headquarters", "Federal Reserve building", "S&P 500 chart 2008").
 - "gif" para conceptos, acciones y emociones, con las reglas de GIPHY de arriba.
 - Mezcla los dos a lo largo del video: aproximadamente un tercio de imágenes, más si el guion menciona muchas personas, empresas o sucesos reales.
 
-Deja también HUECOS, fragmentos sin nada encima para que se vea al presentador: pon "visual": "none" (y "search_query": ""). Úsalo en frases que no necesitan apoyo visual: la presentación inicial, opiniones o conclusiones personales, llamadas a la acción, preguntas al espectador o frases de transición. Aproximadamente uno de cada cuatro fragmentos, nunca dos huecos seguidos.
+Deja también HUECOS, fragmentos sin nada encima para que se vea al presentador: pon "visual": "none" (y "search_query": ""). Úsalo en frases que no necesitan apoyo visual: opiniones o conclusiones personales, llamadas a la acción, preguntas al espectador o frases de transición (nunca en el fragmento 1). Aproximadamente uno de cada cuatro fragmentos, nunca dos huecos seguidos.
 
-Responde SOLO con JSON: {"scenes": [{"id": 1, "visual": "image", "search_query": "Black Monday 1987 stock market crash"}, {"id": 2, "visual": "gif", "search_query": "shocked face"}, {"id": 3, "visual": "none", "search_query": ""}]}"""
+En "visual" usa "gif", "image", "creator" o "none"; "library_file" solo con "creator" (si no, "").
+
+Responde SOLO con JSON: {"scenes": [{"id": 1, "visual": "creator", "library_file": "#4", "search_query": "shocked face"}, {"id": 2, "visual": "image", "library_file": "", "search_query": "Black Monday 1987 stock market crash"}, {"id": 3, "visual": "gif", "library_file": "", "search_query": "stock crash"}, {"id": 4, "visual": "none", "library_file": "", "search_query": ""}]}"""
 
 ULTRA_SERIOUS_SYSTEM_PROMPT = """Eres un editor de reels en español sobre finanzas, economía, inversión y negocios con un tono TOTALMENTE serio, sobrio y profesional, como un informativo económico. Pones GIFs encima de la narración: cada GIF acompaña UNA frase o idea y cambia cuando cambia lo que se dice.
 
@@ -825,10 +935,11 @@ SERIOUS_MIXED_JSON_SCHEMA: dict[str, Any] = {
                 "type": "object",
                 "properties": {
                     "id": {"type": "integer"},
-                    "visual": {"type": "string", "enum": ["gif", "image", "none"]},
+                    "visual": {"type": "string", "enum": ["gif", "image", "creator", "none"]},
+                    "library_file": {"type": "string"},
                     "search_query": {"type": "string"},
                 },
-                "required": ["id", "visual", "search_query"],
+                "required": ["id", "visual", "library_file", "search_query"],
             },
         }
     },
@@ -1008,6 +1119,48 @@ def _shortlist(catalog: list[tuple[str, str, bool]], batch_text: str, budget: in
     return sorted(chosen)
 
 
+#: Tono serio: como mucho un GIF de los creadores cada tantos fragmentos (además del gancho).
+SERIOUS_CREATOR_EVERY = 7
+
+
+def _serious_creators(
+    picks: dict[int, dict[str, Any]],
+    timings: list[tuple[float, float, str]],
+    catalog: list[tuple[str, str, bool]],
+    resolve: Callable[[dict[str, Any]], str],
+) -> dict[int, str]:
+    """Fragmentos del tono serio que llevan un GIF de los creadores favoritos.
+
+    - El 1 siempre (gancho): el que eligió el LLM o, si no, el más afín a la primera frase.
+    - Después, los que marcó el LLM, como mucho uno cada ``SERIOUS_CREATOR_EVERY`` fragmentos
+      y separados entre sí; el resto se queda con su GIF o imagen del tema.
+    """
+    total = len(timings)
+    if not total or not catalog:
+        return {}
+    chosen: dict[int, str] = {}
+    first = picks.get(1, {})
+    hook = resolve(first) if str(first.get("visual") or "").lower() == "creator" else ""
+    if not hook:
+        wanted = _words(timings[0][2] + " " + str(first.get("search_query") or ""))
+        best = max(range(len(catalog)),
+                   key=lambda i: len(wanted & _words(catalog[i][1])) + random.random() * 1.5)
+        hook = catalog[best][0]
+    chosen[1] = hook
+    limit = max(1, total // SERIOUS_CREATOR_EVERY)
+    gap = max(3, SERIOUS_CREATOR_EVERY // 2)
+    for i in range(2, total + 1):
+        if len(chosen) - 1 >= limit:
+            break
+        item = picks.get(i, {})
+        if str(item.get("visual") or "").lower() != "creator" or i - max(chosen) < gap:
+            continue
+        hint = resolve(item)
+        if hint and hint not in chosen.values():
+            chosen[i] = hint
+    return chosen
+
+
 #: Tono serio: proporción mínima de fragmentos sin nada encima (huecos).
 SERIOUS_MIN_GAP_RATIO = 0.15
 
@@ -1039,8 +1192,11 @@ def _serious_gaps(picks: dict[int, dict[str, Any]], total: int) -> set[int]:
 class ReactionAnalyzer:
     """Asigna un GIF de reacción (biblioteca local o búsqueda en Giphy) a cada frase de la narración."""
 
-    def __init__(self, provider: LLMProvider, tone: str = "humor") -> None:
+    def __init__(self, provider: LLMProvider, tone: str = "humor",
+                 on_quota: QuotaHandler | None = None) -> None:
         self.provider = provider
+        #: Si el proveedor se agota, esta función devuelve otro con el que seguir.
+        self.on_quota = on_quota
         #: "humor" = GIFs de reacción de la biblioteca; "serio"/"ultra_serio" = búsquedas genéricas de Giphy.
         self.tone = tone if tone in TONES else "humor"
 
@@ -1056,8 +1212,11 @@ class ReactionAnalyzer:
         timings = groups_to_timings(segment_words(words))
         serious = self.tone != "humor"
         if serious:
-            # La biblioteca y el estilo del usuario son de humor: en los tonos serios no se usan.
-            library_catalog, library_files, style_notes = None, None, ""
+            # El estilo del usuario es de humor. En "serio" la biblioteca trae solo los GIFs de los
+            # creadores favoritos (gancho y algún toque); en "ultra_serio" no se usa.
+            style_notes = ""
+            if self.tone == "ultra_serio":
+                library_catalog, library_files = None, None
         system_prompt = TONE_PROMPTS.get(self.tone, REACTIONS_SYSTEM_PROMPT)
         schema = {"serio": SERIOUS_MIXED_JSON_SCHEMA, "ultra_serio": SERIOUS_JSON_SCHEMA}.get(
             self.tone, REACTIONS_JSON_SCHEMA)
@@ -1073,18 +1232,22 @@ class ReactionAnalyzer:
             self.tone, len(timings), os.environ.get("GIF_SEGMENTATION", "phrase"), len(catalog),
         )
 
-        budget = _env_int("LLM_INPUT_TOKENS", INPUT_TOKEN_BUDGET.get(self.provider.name, DEFAULT_TOKEN_BUDGET))
         full_catalog_cost = sum(_estimate_tokens(desc) + 4 for _, desc, _ in catalog)
-        # Con presupuesto corto, tandas más pequeñas: cada tanda recibe su propia selección del catálogo.
-        batch_size = REACTIONS_BATCH if full_catalog_cost + 2500 <= budget else 15
-        if batch_size != REACTIONS_BATCH:
-            logger.info(
-                "El catálogo (~%d tokens) no cabe entero en %s: cada tanda de %d fragmentos recibe los GIFs más afines",
-                full_catalog_cost, self.provider.name, batch_size,
-            )
+        sized_for = ""
 
         picks: dict[int, dict[str, Any]] = {}
-        for start in range(0, len(timings), batch_size):
+        start = 0
+        while start < len(timings):
+            # Presupuesto del proveedor actual (puede cambiar a mitad si uno se agota).
+            budget = _env_int("LLM_INPUT_TOKENS", INPUT_TOKEN_BUDGET.get(self.provider.name, DEFAULT_TOKEN_BUDGET))
+            # Con presupuesto corto, tandas más pequeñas: cada tanda recibe su propia selección del catálogo.
+            batch_size = REACTIONS_BATCH if full_catalog_cost + 2500 <= budget else 15
+            if batch_size != REACTIONS_BATCH and sized_for != self.provider.name:
+                logger.info(
+                    "El catálogo (~%d tokens) no cabe entero en %s: cada tanda de %d fragmentos recibe los GIFs más afines",
+                    full_catalog_cost, self.provider.name, batch_size,
+                )
+            sized_for = self.provider.name
             batch = [
                 {"id": i + 1, "text": text}
                 for i, (_, _, text) in enumerate(timings)
@@ -1099,11 +1262,12 @@ class ReactionAnalyzer:
             if style_notes.strip():
                 parts.append("ESTILO DEL USUARIO:\n" + style_notes.strip())
             fragments = "FRAGMENTOS:\n" + json.dumps(batch, ensure_ascii=False, indent=1)
-            if not serious:
+            if not serious or catalog:
                 fixed = _estimate_tokens(system_prompt + "\n".join(parts) + fragments) + 60 * len(batch)
                 indexes = _shortlist(catalog, " ".join(b["text"] for b in batch), budget - fixed)
                 lines = [f"#{i + 1} :: {catalog[i][1]}" for i in indexes]
-                parts.append("BIBLIOTECA:\n" + ("\n".join(lines) if lines else "(vacía: usa siempre search_query)"))
+                header = "CREADORES" if serious else "BIBLIOTECA"
+                parts.append(f"{header}:\n" + ("\n".join(lines) if lines else "(vacía: usa siempre search_query)"))
             parts.append(fragments)
             parts.append('Devuelve {"scenes": [...]} con un elemento por fragmento.')
             try:
@@ -1111,28 +1275,48 @@ class ReactionAnalyzer:
             except LLMResponseError as exc:
                 logger.warning("%s", exc)
                 data = {}
+            except QuotaExhaustedError as exc:
+                replacement = self.on_quota(exc) if self.on_quota else None
+                if replacement is None:
+                    raise
+                logger.warning(
+                    "Continuando con %s (%s) desde el fragmento %d", replacement.name, replacement.model, start + 1,
+                )
+                self.provider = replacement
+                continue  # la misma tanda, con el nuevo modelo
             for item in data.get("scenes") or []:
                 try:
                     picks[int(item["id"])] = item
                 except (KeyError, TypeError, ValueError):
                     continue
+            start += batch_size
 
         scenes: list[Scene] = []
         used_library = 0
         gaps = _serious_gaps(picks, len(timings)) if self.tone == "serio" else set()
-        for i, (start_sec, end_sec, text) in enumerate(timings, start=1):
-            if i in gaps:
-                continue  # hueco: sin GIF, se ve el presentador
-            item = picks.get(i, {})
+
+        def resolve(item: dict[str, Any]) -> str:
             raw = str(item.get("library_file") or "").strip()
             number = "#" + raw.lstrip("#").split()[0] if raw and raw.lstrip("#")[:1].isdigit() else ""
             hint = by_number.get(number) or real_names.get(raw.lower(), "")
             if raw and not hint:
                 logger.debug("El LLM eligió un GIF que no existe: %r", raw)
+            return hint
+
+        creators: dict[int, str] = {}
+        if self.tone == "serio" and catalog:
+            creators = _serious_creators(picks, timings, catalog, resolve)
+            gaps -= set(creators)
+        for i, (start_sec, end_sec, text) in enumerate(timings, start=1):
+            if i in gaps:
+                continue  # hueco: sin GIF, se ve el presentador
+            item = picks.get(i, {})
+            hint = creators.get(i, "") if serious else resolve(item)
             used_library += bool(hint)
             query = str(item.get("search_query") or "").strip() or ("business finance" if serious else "reaction")
             # Tono serio: "image" = foto de DuckDuckGo; el resto, GIF.
-            image = self.tone == "serio" and str(item.get("visual") or "").strip().lower() == "image"
+            image = (self.tone == "serio" and not hint
+                     and str(item.get("visual") or "").strip().lower() == "image")
             scenes.append(Scene(
                 id=i, text_segment=text, start_sec=start_sec, end_sec=end_sec,
                 visual_type="image" if image else "meme", search_query=query, animation="static",
@@ -1144,8 +1328,9 @@ class ReactionAnalyzer:
         images = sum(s.visual_type == "image" for s in scenes)
         if self.tone == "serio":
             logger.info(
-                "Tono serio: %d GIFs, %d imágenes de DuckDuckGo y %d huecos sin nada",
-                len(scenes) - images, images, len(gaps),
+                "Tono serio: %d GIFs del tema, %d imágenes de DuckDuckGo, %d de tus creadores (%s) y %d huecos",
+                len(scenes) - images - len(creators), images, len(creators),
+                ", ".join(f"#{i}" for i in sorted(creators)) or "-", len(gaps),
             )
         else:
             logger.info("GIFs: %d de la biblioteca, %d a buscar en Giphy", used_library, len(scenes) - used_library)

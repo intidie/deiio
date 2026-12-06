@@ -169,7 +169,7 @@ class AssetFetcher:
         self._load_dotenv()
         #: "humor" = biblioteca y creadores favoritos; "serio" = GIFs genéricos y vídeo stock.
         self.tone = tone
-        if tone != "humor":
+        if tone == "ultra_serio":
             library = None
         self.library = library
         self._search_cache: dict[tuple[str, str, str], list[Candidate]] = {}
@@ -181,7 +181,8 @@ class AssetFetcher:
         #: Con Giphy limitado a los favoritos, la biblioteca no puede fallar: siempre devuelve algo.
         from .sources import giphy_only_favorites, giphy_priority_users
 
-        self.library_last_resort = bool(library is not None and giphy_priority_users() and giphy_only_favorites())
+        self.library_last_resort = bool(
+            tone == "humor" and library is not None and giphy_priority_users() and giphy_only_favorites())
         self._favorite_users = set(giphy_priority_users()) if tone == "humor" else set()
         self.assets_dir = Path(assets_dir)
         self.assets_dir.mkdir(parents=True, exist_ok=True)
@@ -297,7 +298,8 @@ class AssetFetcher:
             logger.warning("Escena %s sin search_query; se omite", scene.id)
             return None
 
-        if self.library is not None:
+        # Tono serio: la biblioteca solo para los GIFs de creadores que eligió el análisis.
+        if self.library is not None and (self.tone == "humor" or scene.asset_hint):
             asset = self._from_library(scene, index, query)
             if asset is not None:
                 return asset
@@ -340,7 +342,11 @@ class AssetFetcher:
         hinted = self.library.path_of(scene.asset_hint) if scene.asset_hint else None
         if hinted is not None and hinted.name not in recent:
             options.append(hinted)
-        options += self.library.search(query, exclude=recent + [p.name for p in options], limit=3)
+        if self.tone != "humor":
+            # Solo creadores favoritos: si el elegido acaba de salir, el favorito menos usado.
+            options += self._least_used_favorites(exclude=recent + [p.name for p in options])
+        else:
+            options += self.library.search(query, exclude=recent + [p.name for p in options], limit=3)
         if self.library_last_resort:
             # Sin GIFs genéricos: el más parecido aunque coincida poco y, si nada coincide,
             # el favorito menos usado. Así nunca se recurre a Giphy genérico.
