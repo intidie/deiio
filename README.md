@@ -188,7 +188,7 @@ python main.py --audio .\locucion.mp3 --output .\broll_video01 --reuse
 |---|---|
 | `--audio` | Audio de locución `.mp3` o `.wav` (**requerido**) |
 | `--script` | Guion original `.txt` (opcional) |
-| `--output` | Carpeta de salida (por defecto `./output_<nombre_audio>`) |
+| `--output` | Carpeta donde se crea la del proyecto, con el nombre del audio (por defecto, la carpeta actual) |
 | `--tone` | `humor` (por defecto), `serio` o `ultra_serio` (ver «Tono del guion») |
 | `--model` | Modelo concreto del proveedor (p. ej. `openai/gpt-oss-20b`, `gemini-flash-lite-latest`, `opus`) |
 | `--provider` | `cloud` (Groq, por defecto), `gemini`, `local` (Ollama) o `claude` (Claude Code) |
@@ -199,13 +199,15 @@ python main.py --audio .\locucion.mp3 --output .\broll_video01 --reuse
 ### Salida
 
 ```
-output_locucion/
+locucion/            # una carpeta por vídeo, con el nombre del audio
 ├── transcript.json   # segmentos de Whisper (depuración)
 ├── scenes.json       # escenas del LLM, ya validadas y sin solapes
 ├── assets.json       # qué archivo corresponde a cada escena y de dónde salió
 ├── assets/           # broll_001.jpg, broll_002.png, broll_003.mp4 …
 └── timeline.xml      # XMEML v4 para Premiere Pro
 ```
+
+Cada vídeo nuevo crea su propia carpeta (`locucion`, y `locucion_2` si repites el nombre): nunca se borra ni se sobrescribe lo anterior, así puedes seguir con Premiere abierto en un vídeo mientras generas otro. Con `--reuse` se reutiliza la transcripción y el análisis de la carpeta existente, y los recursos y el timeline nuevos se guardan al lado (`assets_2`, `timeline_2.xml`).
 
 Si quieres cambiar una búsqueda, edita `scenes.json` y vuelve a ejecutar el comando con `--reuse`. Así no se vuelve a transcribir ni a llamar al LLM.
 
@@ -216,8 +218,8 @@ Si quieres cambiar una búsqueda, edita `scenes.json` y vuelve a ejecutar el com
    ```powershell
    python main.py --audio .\locucion.mp3 --script .\guion.txt -v
    ```
-3. Revisa `output_locucion\scenes.json`: los tiempos deben coincidir con lo que se oye y las `search_query` deben estar en inglés.
-4. Revisa `output_locucion\assets\`: los archivos van numerados en orden cronológico.
+3. Revisa `locucion\scenes.json`: los tiempos deben coincidir con lo que se oye y las `search_query` deben estar en inglés.
+4. Revisa `locucion\assets\`: los archivos van numerados en orden cronológico.
 5. En Premiere Pro, ve a **Archivo → Importar** y elige `timeline.xml`. Se crea una secuencia 1080x1920 a 30 fps con:
    - **V1** vacía: arrastra ahí el video con subtítulos de LaFe-tool, empezando en `00:00:00:00`.
    - **V2** con el B-roll, sincronizado y con keyframes de escala y posición (`zoom_in`, `zoom_out`, `pan_left` o `static`).

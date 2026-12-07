@@ -1,7 +1,7 @@
 # Lanzador de auto-broll para el acceso directo del escritorio.
 # - Doble clic: pide el audio (.mp3/.wav) y, opcionalmente, el guion (.txt).
 # - Arrastrar archivos sobre el icono: usa el .mp3/.wav y el .txt soltados.
-# La salida se crea junto al audio: <carpeta_del_audio>\output_<nombre_audio>
+# La salida se crea junto al audio, en su propia carpeta: <carpeta_del_audio>\<nombre_audio>
 
 $ErrorActionPreference = "Stop"
 $repo = $PSScriptRoot
@@ -93,8 +93,9 @@ if ($keyVar) {
 
 # 5) Ejecutar
 $audioItem = Get-Item -LiteralPath $audio
-$output = Join-Path $audioItem.DirectoryName ("output_" + $audioItem.BaseName)
-$cliArgs = @("main.py", "--audio", $audioItem.FullName, "--provider", $provider, "--tone", $tone, "--output", $output)
+$base = $audioItem.DirectoryName
+$output = Join-Path $base $audioItem.BaseName   # carpeta del proyecto (main.py la crea nueva si ya existe)
+$cliArgs = @("main.py", "--audio", $audioItem.FullName, "--provider", $provider, "--tone", $tone, "--output", $base)
 if ($script) { $cliArgs += @("--script", $script) }
 if (Test-Path (Join-Path $output "scenes.json")) {
     $reuse = Read-Host "Ya existe un analisis previo en esa carpeta. Reutilizarlo? [s/N]"
@@ -108,7 +109,9 @@ $code = $LASTEXITCODE
 if ($code -eq 0) {
     Write-Host ""
     Write-Host "Listo. Importa timeline.xml en Premiere (Archivo > Importar)." -ForegroundColor Green
-    Start-Process explorer.exe $output
+    # Carpeta del proyecto recien creada (puede llamarse nombre_2 si ya existia otra).
+    $made = Get-ChildItem -LiteralPath $base -Directory | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    Start-Process explorer.exe $(if ($made) { $made.FullName } else { $base })
 } else {
     Write-Host "auto-broll termino con errores (codigo $code)." -ForegroundColor Red
 }

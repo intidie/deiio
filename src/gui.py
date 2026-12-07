@@ -29,6 +29,8 @@ from typing import Any, Callable
 
 import customtkinter as ctk
 
+from .projects import project_dir, safe_name
+
 REPO = Path(__file__).resolve().parent.parent
 ENV_FILE = REPO / ".env"
 ENV_EXAMPLE = REPO / ".env.example"
@@ -132,7 +134,8 @@ def save_settings(data: dict[str, Any]) -> None:
 
 
 def default_output(audio: Path) -> Path:
-    return audio.parent / f"output_{audio.stem}"
+    """Carpeta donde se crea la del proyecto (por defecto, junto al audio)."""
+    return audio.parent
 
 
 # --------------------------------------------------------------------------- #
@@ -432,13 +435,17 @@ class App(_Window):
         self.output_var = ctk.StringVar()
         self._file_row(files, "Audio", self.audio_var, self._pick_audio)
         self._file_row(files, "Guion (opcional)", self.script_var, self._pick_script, clear=True)
-        self._file_row(files, "Carpeta de salida", self.output_var, self._pick_output)
+        self._file_row(files, "Guardar en", self.output_var, self._pick_output)
+        self.project_label = ctk.CTkLabel(files, text="", text_color=COLORS["muted"], font=self._fonts["small"],
+                                          anchor="w", justify="left", wraplength=390)
+        self.project_label.pack(anchor="w", padx=16, pady=(0, 6))
         hint = "Arrastra el audio y el guion a esta ventana." if HAS_DND else "Elige el audio (.mp3 o .wav)."
         ctk.CTkLabel(files, text=hint, text_color=COLORS["muted"], font=self._fonts["small"]).pack(
             anchor="w", padx=16, pady=(0, 4))
         self.reuse_var = ctk.BooleanVar(value=False)
         self.reuse_check = ctk.CTkCheckBox(files, text="Reutilizar lo ya generado en esa carpeta",
-                                           variable=self.reuse_var, font=self._fonts["small"])
+                                           variable=self.reuse_var, font=self._fonts["small"],
+                                           command=lambda: self._output_changed())
         self.reuse_check.pack(anchor="w", padx=16, pady=(2, 14))
         self.audio_var.trace_add("write", lambda *_: self._audio_changed())
         self.output_var.trace_add("write", lambda *_: self._output_changed())
@@ -627,9 +634,20 @@ class App(_Window):
         audio = self.audio_var.get().strip()
         if audio and not self._output_custom:
             self.output_var.set(str(default_output(Path(audio))))
+        self._output_changed()
 
     def _output_changed(self) -> None:
-        out = Path(self.output_var.get().strip() or ".")
+        base = Path(self.output_var.get().strip() or ".")
+        audio = self.audio_var.get().strip()
+        name = safe_name(Path(audio).stem) if audio else ""
+        out = project_dir(base, name, reuse=True) if name else base
+        if name:
+            exists = out.is_dir() and any(out.iterdir())
+            self.project_label.configure(
+                text=f"Se guardará en: {out}" if exists and self.reuse_var.get()
+                else f"Se creará la carpeta: {project_dir(base, name)}")
+        else:
+            self.project_label.configure(text="Dentro se crea una carpeta con el nombre del audio.")
         has_transcript = (out / "transcript.json").is_file()
         has_scenes = (out / "scenes.json").is_file()
         if has_transcript or has_scenes:
@@ -741,7 +759,7 @@ class App(_Window):
                 KeysDialog(self, self._keys_saved)
             return
         self._collect_settings()
-        output = Path(self.output_var.get().strip() or default_output(audio))
+        output = Path(self.output_var.get().strip() or default_output(audio))  # la carpeta del proyecto la crea main.py
         args = ["--audio", str(audio), "--output", str(output), "--provider", provider,
                 "--tone", self._tone(), "--mode", MODES[self.mode_menu.get()],
                 "--whisper-model", self.whisper_menu.get()]

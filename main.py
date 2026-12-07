@@ -37,7 +37,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--output",
         type=Path,
         default=None,
-        help="Carpeta de salida (por defecto ./output_<nombre_audio>).",
+        help="Carpeta donde se crea la carpeta del proyecto, con el nombre del audio "
+             "(por defecto, la carpeta actual). Cada vídeo va en su propia carpeta.",
     )
     parser.add_argument(
         "--provider",
@@ -113,7 +114,11 @@ def validate_inputs(args: argparse.Namespace) -> tuple[Path, Path | None, Path]:
         if not script.is_file():
             raise SystemExit(f"[error] No existe el guion: {script}")
 
-    output: Path = (args.output or Path.cwd() / f"output_{audio.stem}").expanduser().resolve()
+    from src.projects import project_dir
+
+    base: Path = (args.output or Path.cwd()).expanduser().resolve()
+    # <carpeta elegida>/<nombre del audio>/: nueva para cada vídeo; con --reuse, la existente.
+    output = project_dir(base, audio.stem, args.reuse)
     output.mkdir(parents=True, exist_ok=True)
     return audio, script, output
 
@@ -286,12 +291,12 @@ def run(argv: list[str] | None = None) -> int:
     logger.info("      %d escenas", len(scenes))
 
     # 3) Descarga de recursos
-    assets_dir = output / "assets"
+    # Nunca se borra ni se sobrescribe nada: Premiere puede tener abiertos los clips de una
+    # ejecución anterior. Si ya hay recursos (p. ej. con --reuse), se usa assets_2, assets_3...
+    from src.projects import unique_dir, unique_file
+
+    assets_dir = unique_dir(output, "assets")
     logger.info("[3/4] Descargando recursos en %s", assets_dir)
-    # Se descarga todo de nuevo: se eliminan B-rolls de ejecuciones anteriores
-    # para que no queden archivos huérfanos con otra numeración.
-    for old in assets_dir.glob("broll_*.*"):
-        old.unlink(missing_ok=True)
     fetcher = AssetFetcher(assets_dir, library=library, tone=tone)
     if reactions:
         # Las imágenes y GIFs sin movimiento duran menos: su fragmento se reparte entre varios.
@@ -306,7 +311,7 @@ def run(argv: list[str] | None = None) -> int:
     logger.info("[4/4] Exportando timeline.xml")
     timeline = export_timeline(
         assets,
-        output / "timeline.xml",
+        unique_file(output, "timeline", ".xml"),
         sequence_name=f"auto-broll_{audio.stem}",
         audio_path=audio,
         total_duration_sec=segments[-1].end_sec,
